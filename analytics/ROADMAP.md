@@ -15,12 +15,17 @@
 2. **Стадия = измеримый DoD, а не список фич** (раздел 21). Стадия закрывается
    метриками на golden-корпусе, а не «выполненным списком».
 3. **Дистрибуция догоняет аудиторию** (решение ТК-7, раздел 18.7): MVP — bin +
-   crates.io; AppImage/deb/rpm — BETA; MSI/pkg/Docker/PyPI/npm — PROD;
-   Maven/SBOM/подписи — EXTENDED-PROD.
+   crates.io; с конца ALPHA запускаемые установщики содержат **CLI + GUI**
+   ([ADR-0011](adr/ADR-0011-core-gui-split.md)); AppImage/deb/rpm — BETA;
+   MSI/pkg/Docker/PyPI/npm — PROD; Maven/SBOM/подписи — EXTENDED-PROD.
 4. **Долгий хвост (≈ 80 % усилий, ≈ 20 % ценности) не блокирует запуск**: xls, doc,
    rtf, OCR, WASM, серверный режим — FUTURE и дальше, по спросу.
 5. **«Нулевой флаг даёт хороший результат»** (раздел 18.5): пресеты `--preset`
    входят в ALPHA, до того как CLI получит полный набор из 20+ флагов.
+6. **GUI — тонкая оболочка над ядром** ([ADR-0011](adr/ADR-0011-core-gui-split.md),
+   [UI-ARCHITECT.md](UI-ARCHITECT.md)): UI-MVP стартует сразу после E7-4
+   (пресеты, ALPHA) и идёт параллельным треком UI-MVP → UI-ALPHA → UI-BETA →
+   UI-PROD → UI-EXTENDED; библиотечные артефакты UI не содержат.
 
 ---
 
@@ -29,11 +34,11 @@
 | Стадия | Цель | Ключевое содержание | DoD (критерий выхода) | Артефакты дистрибуции |
 |---|---|---|---|---|
 | **MVP** | доказать конвейер | IR + стриминг + GFM-рендерер; декодеры txt, csv, html; эвристики заголовков/списков/таблиц v0; CLI `convert`; golden-корпус v0 (≥ 20 файлов/формат); property-тест «ни одного потерянного символа» | 1 ГиБ txt/csv при памяти ≤ 64 МиБ; 0 потерянных символов; полнота таблиц на txt/csv-корпусе ≥ 70 % | zip/tar.gz-бинарники (3 ОС), `oryamd-core` на crates.io |
-| **ALPHA** | качество структуры | `DocProfile` (4.1); каскадный детектор таблиц v2 (5.5); confidence-merge + `--explain` (7.5); zip-xml-движок → docx, xlsx; пресеты `--preset` | корпус: полнота таблиц ≥ 85 %, точность заголовков ≥ 90 % на docx-корпусе; CI-гейт по golden-файлам | + GitHub Releases, `oryamd` на crates.io |
-| **BETA** | широта форматов | pdf (постранично + координатный детектор), odt, epub; полный табличный маппинг json/xml (child-table, чанки, `--stream-strict`); batch-режим; восстановление после ошибок; лимиты безопасности; событийное логирование (16) | все 13 форматов — корпус без падений; benchmark-джоба в CI; ошибки JSON/XML → skip + warning | + AppImage, .deb, .rpm |
-| **PROD** | v1.0 — рабочий инструмент | rtf, xls, doc (собственный экстрактор); C-ABI → PyO3 (pip) и napi-rs (npm); MSI, pkg/dmg, Docker distroless; fuzzing json/zip/xml/pdf; цели производительности раздела 13 | цели раздела 13 выполнены; 24 ч fuzzing без crash; wheels/npm на всех платформах | полная матрица раздела 12 без Maven |
-| **EXTENDED-PROD** | экосистема и доверие | JNI → Maven Central; SBOM (cargo-auditable), подписи (cosign/minisign), воспроизводимые сборки; `--frontmatter`, `--image-mode=extract`, профили commonmark/github; `--table-range`; калибровка на публичном корпусе | артефакты подписаны и воспроизводимы; Maven Central: `ai.oryamd:oryamd`; метрики корпуса опубликованы | + Maven-артефакты, SBOM/checksums/подписи |
-| **FUTURE** | расширение скоупа | OCR сканированных PDF (`--ocr`); WASM; источники `HttpStream`/URL; сноски и комментарии docx; multi-sheet xlsx → связанные документы; динамические декодеры-плагины | каждая фича — за feature-флагом, ядро не тяжелеет | + WASM-пакет, каналы pre-release |
+| **ALPHA** | качество структуры | `DocProfile` (4.1); каскадный детектор таблиц v2 (5.5); confidence-merge + `--explain` (7.5); zip-xml-движок → docx, xlsx; пресеты `--preset`; **UI-MVP: Tauri Simple-режим** (после E7-4) | корпус: полнота таблиц ≥ 85 %, точность заголовков ≥ 90 % на docx-корпусе; CI-гейт по golden-файлам; UI-сценарий «dropzone → `.md` рядом → сводка» на 3 ОС | + GitHub Releases, `oryamd` на crates.io, установщики (CLI + GUI) |
+| **BETA** | широта форматов | pdf (постранично + координатный детектор), odt, epub; полный табличный маппинг json/xml (child-table, чанки, `--stream-strict`); batch-режим; восстановление после ошибок; лимиты безопасности; событийное логирование (16); **UI-ALPHA: прогресс, отмена, бейджи, DocProfile-tuning** | все 13 форматов — корпус без падений; benchmark-джоба в CI; ошибки JSON/XML → skip + warning; отмена в UI не оставляет частичных файлов | + AppImage, .deb, .rpm (CLI + GUI) |
+| **PROD** | v1.0 — рабочий инструмент | rtf, xls, doc (собственный экстрактор); C-ABI → PyO3 (pip) и napi-rs (npm); MSI, pkg/dmg (**CLI + GUI**), Docker distroless (только CLI); fuzzing json/zip/xml/pdf; цели производительности раздела 13; **UI-BETA: Advanced-панель, «показать команду»** | цели раздела 13 выполнены; 24 ч fuzzing без crash; wheels/npm на всех платформах; тест-таблица маппинга UI ↔ CLI зелёная | полная матрица раздела 12 без Maven |
+| **EXTENDED-PROD** | экосистема и доверие | JNI → Maven Central; SBOM (cargo-auditable), подписи (cosign/minisign), воспроизводимые сборки; `--frontmatter`, `--image-mode=extract`, профили commonmark/github; `--table-range`; калибровка на публичном корпусе; **UI-PROD: отчёт `--explain`, история, RU/EN** | артефакты подписаны и воспроизводимы; Maven Central: `ai.oryamd:oryamd`; метрики корпуса опубликованы | + Maven-артефакты, SBOM/checksums/подписи |
+| **FUTURE** | расширение скоупа | OCR сканированных PDF (`--ocr`); WASM; источники `HttpStream`/URL; сноски и комментарии docx; multi-sheet xlsx → связанные документы; динамические декодеры-плагины; **UI-EXTENDED: WASM-simple, автообновления GUI** | каждая фича — за feature-флагом, ядро не тяжелеет | + WASM-пакет, каналы pre-release |
 | **EXTENDED-FUTURE** | стратегические направления | семантический слой для RAG/LLM (`--chunk-by-heading`); ML-детектор таблиц; серверный режим REST/gRPC; `oryamd diff`; DSL community-декодеров; коннекторы S3/GDrive; обратная конвертация md → docx | отдельный RFC на каждое направление; в ядро — только с метриками | по мере RFC |
 
 ---
@@ -69,7 +74,7 @@ Pareto-анализа № 1 (раздел 17) — ≈ 70 % начальной ц
 **Артефакты:** zip/tar.gz-бинарники (3 ОС), `oryamd-core` на crates.io.
 
 **Осознанно не делается:** docx/xlsx (ALPHA), pdf (BETA), биндинги и упаковка
-(PROD), пресеты (ALPHA).
+(PROD), пресеты (ALPHA), GUI/UI (ALPHA, после E7-4).
 
 ---
 
@@ -90,6 +95,16 @@ Pareto-анализа № 1 (раздел 17) — ≈ 70 % начальной ц
 - Пресеты `--preset report|spreadsheet|api|book`
 - CI-гейт по golden-файлам (изменение вывода на корпусе ломает сборку)
 
+**UI-MVP (стартует сразу после E7-4 «пресеты», завершается в ALPHA) —
+[ADR-0011](adr/ADR-0011-core-gui-split.md), [UI-PROMPTS.md](UI-PROMPTS.md) §3**
+
+- `crates/oryamd-ui/` — Tauri 2-оболочка, потребляющая ядро напрямую по Rust API
+- Simple-экран: dropzone, очередь файлов, кнопка «Конвертировать», правило
+  результата (`.md` рядом с исходниками), базовая сводка
+- Auto-пресет по формату файла (`detect_format` → `Spreadsheet|Api|Report|Book`);
+  без DocProfile-tuning (это UI-ALPHA), ручные настройки > auto
+- Bundling установщиков: msi/AppImage/deb/rpm/pkg/dmg включают **CLI + GUI**
+
 **DoD**
 
 | Метрика | Значение |
@@ -98,8 +113,10 @@ Pareto-анализа № 1 (раздел 17) — ≈ 70 % начальной ц
 | Точность заголовков (docx-корпус) | ≥ 90 % |
 | Память | без деградации относительно MVP |
 | CI-гейт golden-файлов | включён и блокирует merge |
+| UI-MVP сценарий | «перетащил файлы → Конвертировать → `.md` рядом → сводка» работает на win/linux/macos |
 
-**Артефакты:** + GitHub Releases, объединённый crate `oryamd` на crates.io.
+**Артефакты:** + GitHub Releases, объединённый crate `oryamd` на crates.io,
+установщики с **CLI + GUI** ([ADR-0011](adr/ADR-0011-core-gui-split.md)).
 
 ---
 
@@ -120,6 +137,10 @@ Pareto-анализа № 1 (раздел 17) — ≈ 70 % начальной ц
 - Лимиты безопасности: zip-bomb, глубина XML/HTML, `--max-columns`, `--max-mem`,
   `--timeout`
 - Событийное логирование по разделу 16 — [ADR-0009](adr/ADR-0009-event-logging.md)
+- **UI-ALPHA** — [UI-PROMPTS.md](UI-PROMPTS.md) §4: EventBridge поверх
+  streaming-каналов ядра, прогресс per-file, отмена (по файлу и партии, без
+  «наполовину конвертированных» файлов), warning-бейджи, auto-tuning по
+  `DocProfile`
 
 **DoD**
 
@@ -129,8 +150,9 @@ Pareto-анализа № 1 (раздел 17) — ≈ 70 % начальной ц
 | Benchmark-джоба в CI | включена |
 | Лог-инвариант (16.4) | < 64 КиБ логов на 1 ГиБ, ни одного потерянного ERROR/WARN |
 | json/xml гиганты | стриминг при O(записи) памяти |
+| Отмена в UI | не оставляет частичных файлов; повторный запуск корректен |
 
-**Артефакты:** + AppImage, .deb, .rpm.
+**Артефакты:** + AppImage, .deb, .rpm (**CLI + GUI**).
 
 ---
 
@@ -144,7 +166,10 @@ Pareto-анализа № 1 (раздел 17) — ≈ 70 % начальной ц
 - Декодеры rtf, xls (calamine), doc (cfb + собственный экстрактор Word Binary
   Format, `--allow-external`)
 - C-ABI `oryamd-ffi` → PyO3 (pip) и napi-rs (npm) — [ADR-0008](adr/ADR-0008-ffi-bindings.md)
-- Упаковка: WiX MSI, pkg/dmg, Docker distroless
+- Упаковка: WiX MSI, pkg/dmg (**CLI + GUI**), Docker distroless (**только CLI**)
+- **UI-BETA** — [UI-ARCHITECT.md](UI-ARCHITECT.md) §6: Advanced-панель полностью
+  (маппинг «контрол UI ↔ флаг CLI ↔ опция core»), кнопка «показать команду»,
+  тест-таблица маппинга в CI
 - Fuzzing json/zip/xml/pdf (cargo-fuzz); criterion-бенчмарки с гейтом −10 %
 
 **DoD**
@@ -154,6 +179,7 @@ Pareto-анализа № 1 (раздел 17) — ≈ 70 % начальной ц
 | Цели раздела 13 | txt/csv ≥ 100 МиБ/с; json/xml ≥ 50; html/xml ≥ 30; docx/odt/epub ≥ 20; pdf ≥ 10; память ≤ 64 МиБ |
 | Fuzzing | 24 ч без crash |
 | Wheels/npm | все платформы (x64 + arm64) |
+| Маппинг UI ↔ CLI | тест-таблица §6.2 UI-ARCHITECT зелёная; расхождение ломает сборку |
 
 **Артефакты:** exe/msi/AppImage/deb/rpm/pkg/Docker/PyPI/npm/crates.io (без Maven).
 
@@ -169,6 +195,8 @@ Pareto-анализа № 1 (раздел 17) — ≈ 70 % начальной ц
 - `--frontmatter`, `--image-mode=extract`, профили commonmark/github
 - `--table-range` — ручная разметка таблиц
 - Калибровка эвристик на публичном корпусе, публикация метрик
+- **UI-PROD** — [UI-ARCHITECT.md](UI-ARCHITECT.md) §8: отчёт `--explain` per-file,
+  история конвертаций, локализация RU/EN, автообновления не входят (FUTURE)
 
 **DoD:** артефакты подписаны и воспроизводимы; Maven-артефакт опубликован;
 метрики корпуса опубликованы.
@@ -179,7 +207,9 @@ Pareto-анализа № 1 (раздел 17) — ≈ 70 % начальной ц
 
 OCR сканированных PDF (`--ocr` — точка расширения); WASM-сборка; источники
 `HttpStream`/URL; извлечение сносок и комментариев docx; multi-sheet xlsx →
-связанные документы; динамические декодеры-плагины.
+связанные документы; динамические декодеры-плагины; **UI-EXTENDED**:
+WASM-версия simple-режима (браузер, поверх WASM-цели ядра), автообновления GUI,
+drag&drop папок с фильтрами.
 
 **Правило стадии:** каждая фича — за feature-флагом, ядро не тяжелеет.
 
@@ -206,6 +236,7 @@ OCR сканированных PDF (`--ocr` — точка расширения)
 | Golden-корпус | изменение вывода на корпусе без обновления golden-файлов ломает сборку (с ALPHA) |
 | Property «ни одного потерянного символа» | выполняется на каждом PR |
 | Benchmark | деградация скорости > 10 % ломает сборку (с BETA) |
+| Маппинг UI ↔ CLI | расхождение тест-таблицы «контрол UI ↔ флаг CLI ↔ опция core» ломает сборку (с UI-BETA, PROD) |
 | Лог-инвариант | < 64 КиБ логов на 1 ГиБ при профиле по умолчанию; json-схема `error`-события — контракт CI |
 | Детерминизм | вывод побайтово одинаков между прогонами (`--threads 1`) |
 | Память | ≤ 64 МиБ сверх буферов независимо от размера файла |
@@ -222,3 +253,4 @@ OCR сканированных PDF (`--ocr` — точка расширения)
 | PDF-таблицы — «рваные» сетки | `--table-sensitivity`, `--table-range`; честная эвристика вместо ложной точности |
 | Неоднородные JSON-массивы → разреженные таблицы | `--heterogeneity-threshold` → key-value секции; режим `--json-mode=list` |
 | Сканированные PDF | OCR — вне скоупа v1, флаг `--ocr` как точка расширения |
+| Tauri/webview — платформенные различия (webkitgtk, WKWebView) | UI — тонкий слой без бизнес-логики; сценарий приёмки гоняется на 3 ОС в CI; front-end без тяжёлых фреймворков |

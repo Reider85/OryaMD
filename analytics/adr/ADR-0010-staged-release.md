@@ -17,10 +17,13 @@ pkg/Docker/PyPI/npm/Maven) ↔ стоимость CI на старте, когд
 | Стадия | Включаемые артефакты |
 |---|---|
 | MVP | zip/tar.gz-бинарники (3 ОС), `oryamd-core` на crates.io |
-| ALPHA | + GitHub Releases, `oryamd` на crates.io |
-| BETA | + AppImage, .deb, .rpm |
-| PROD | + MSI (WiX), pkg/dmg, Docker distroless, PyPI (maturin), npm (napi-rs) |
+| ALPHA | + GitHub Releases, `oryamd` на crates.io, **установщики с CLI + GUI** (UI-MVP, Tauri Simple-режим) |
+| BETA | + AppImage, .deb, .rpm (CLI + GUI) |
+| PROD | + MSI (WiX), pkg/dmg (**CLI + GUI**), Docker distroless (**только CLI**), PyPI (maturin), npm (napi-rs) |
 | EXTENDED-PROD | + Maven Central (JNI), SBOM (cargo-auditable), подписи (cosign/minisign), воспроизводимые сборки |
+
+Правило состава (ADR-0011): **desktop-установщики = CLI + GUI**, Docker и
+библиотечные артефакты (crates.io/PyPI/npm/Maven) — только ядро, без UI.
 
 Все сборки воспроизводимы: pinned toolchains (`rust-toolchain.toml`), lock-файлы,
 _SBOM_, подписи артефактов, checksums.

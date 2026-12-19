@@ -405,10 +405,14 @@ pub enum UiError { Format(String), Io(String), Unsupported { ext: String }, Canc
 
 ## 12. Дорожная карта UI
 
-| Стадия | Состав | Связка с ядром (ARCHITECT.md §20) |
-|---|---|---|
-| UI-MVP | Simple-режим: dropzone, очередь, auto-пресет, правило результата, сводка | после CLI-MVP (`convert` + пресеты) |
-| UI-ALPHA | Прогресс per-file, отмена, бейджи предупреждений | streaming-каналы + warnings |
-| UI-BETA | Advanced-панель полностью (маппинг §6.2), «показать команду» | все флаги CLI стабильны |
-| UI-PROD | Отчёт с `--explain` per-file, история конвертаций, локализация | confidence-merge + `--explain` |
-| UI-EXTENDED | Автообновления, drag&drop папок с фильтрами, WebAssembly-версия simple-режима (browser) | napi/WASM-цель ядра |
+Стадии UI — параллельный трек над стадиями ядра
+([ROADMAP.md](ROADMAP.md), [ADR-0011](adr/ADR-0011-core-gui-split.md));
+состав и промпты — [UI-PROMPTS.md](UI-PROMPTS.md).
+
+| Стадия UI | Состав | Связка с ядром (ARCHITECT.md §20) | Стадия ROADMAP |
+|---|---|---|---|
+| UI-MVP | Simple-режим: dropzone, очередь, auto-пресет, правило результата, сводка; установщики = CLI + GUI | после E7-4 (`convert` + пресеты) | конец ALPHA |
+| UI-ALPHA | Прогресс per-file, отмена, бейджи предупреждений, DocProfile-tuning | streaming-каналы + warnings (E8-10) + `DocProfile` (E5) | BETA |
+| UI-BETA | Advanced-панель полностью (маппинг §6.2), «показать команду» | все флаги CLI стабильны | PROD |
+| UI-PROD | Отчёт с `--explain` per-file, история конвертаций, локализация | confidence-merge + `--explain` | EXTENDED-PROD |
+| UI-EXTENDED | Автообновления, drag&drop папок с фильтрами, WebAssembly-версия simple-режима (browser) | napi/WASM-цель ядра | FUTURE |

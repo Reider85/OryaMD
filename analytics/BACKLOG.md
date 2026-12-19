@@ -37,6 +37,10 @@
 | [E10](#e10--экосистема-и-доверие-extended-prod) | EXTENDED-PROD | Maven, SBOM, подписи, калибровка | P1 |
 | [E11](#e11--расширение-скоупа-future) | FUTURE | OCR, WASM, URL, плагины | P2 |
 | [E12](#e12--стратегические-направления-extended-future) | EXTENDED-FUTURE | RAG-слой, ML, сервер, diff, DSL | P3 (RFC) |
+| [E13](#e13--gui-mvp-tauri-simple-alpha) | ALPHA (после E7-4) | UI-MVP: Tauri Simple-режим, установщики CLI + GUI | P0 |
+| [E14](#e14--gui-alpha-прогресс-отмена-бейджи-beta) | BETA | UI-ALPHA: EventBridge, прогресс, отмена, бейджи, DocProfile-tuning | P0/P1 |
+| [E15](#e15--gui-beta-advanced-панель-prod) | PROD | UI-BETA: Advanced-панель, маппинг UI ↔ CLI, «показать команду» | P1 |
+| [E16](#e16--gui-prod-отчёт-история-локализация-extended-prod) | EXTENDED-PROD | UI-PROD: отчёт `--explain`, история, RU/EN | P1/P2 |
 
 ---
 
@@ -232,20 +236,97 @@
 
 ---
 
+## E13 — GUI MVP: Tauri Simple (ALPHA, после E7-4)
+
+> Цель: запускаемая версия продукта с визуальным интерфейсом — установщики
+> содержат CLI + GUI ([ADR-0011](adr/ADR-0011-core-gui-split.md)).
+> Источник: [UI-ARCHITECT.md](UI-ARCHITECT.md) §1–5, §7;
+> [UI-PROMPTS.md](UI-PROMPTS.md) §2–3. Стартует сразу после E7-4 (пресеты),
+> до закрытия ALPHA-DoD.
+
+| ID | Задача | Детали / приёмка | Размер | Приоритет |
+|---|---|---|---|---|
+| E13-1 | Tauri-каркас, `QueueModel`, правило результата | `crates/oryamd-ui/` (`src-tauri/{main,commands,session,queue,options}.rs` + TS-фронт); `enqueue`/`convert` без отмены; `.md` рядом с исходниками; UI не содержит логики декодирования — промпт UI-MVP-1 | L | P0 |
+| E13-2 | Auto-пресеты по формату | `auto_options(path)` → `detect_format` → `Preset::options()` из core (единый источник истины); без `DocProfile`; `manual > auto` — промпт UI-MVP-2 | M | P0 |
+| E13-3 | SimpleView | dropzone (drag&drop + клик-альтернатива), очередь, статусы `Converting/Done/Failed/Skipped`, базовая сводка, WCAG AA, таблица строк-ключей — промпт UI-MVP-3 | M | P0 |
+| E13-4 | Установщики CLI + GUI | tauri-bundler в cargo-dist: msi/AppImage/deb/rpm/pkg/dmg включают CLI exe + GUI; Docker — только CLI; бандл той же стадии в GitHub Releases | M | P0 |
+
+**Приёмка эпика:** сценарий «перетащил файлы → Конвертировать → `.md` рядом →
+сводка» работает на win/linux/macos; `cargo test -p oryamd-ui` зелёный;
+UI-слой не содержит логики декодирования.
+
+---
+
+## E14 — GUI ALPHA: прогресс, отмена, бейджи (BETA)
+
+> Цель: живой отклик UI на стриминговый конвейер без изменения ядра.
+> Источник: [UI-ARCHITECT.md](UI-ARCHITECT.md) §4.3, §7.1, §8;
+> [UI-PROMPTS.md](UI-PROMPTS.md) §4. Зависимости: streaming-события core
+> (E8-10, ADR-0009), `DocProfile` (E5).
+
+| ID | Задача | Детали / приёмка | Размер | Приоритет |
+|---|---|---|---|---|
+| E14-1 | EventBridge и прогресс per-file | подписка на события стадий конвейера (`Progress {pct, stage}`); mmap → позиция/размер, zip → счётчик записей; без прогресса — неопределённый индикатор | L | P0 |
+| E14-2 | Отмена | по файлу и по партии; обрыв на границе чанка; частичный вывод удаляется (инвариант: нет «наполовину конвертированных») | M | P0 |
+| E14-3 | Warning-бейджи | агрегат `Block::Unknown` + низкий confidence → бейдж «N элементов преобразованы приблизительно» с раскрытием | M | P1 |
+| E14-4 | Auto-tuning по `DocProfile` | уточнения §5.2 UI-ARCHITECT поверх пресета; логируются; кнопка «перекрыть» | M | P1 |
+
+---
+
+## E15 — GUI BETA: Advanced-панель (PROD)
+
+> Цель: полный контроль без потери «Simple-first» — продвинутый режим как
+> «видимая CLI-командная строка». Источник: [UI-ARCHITECT.md](UI-ARCHITECT.md) §6,
+> §6.3; [UI-PROMPTS.md](UI-PROMPTS.md) §5. Зависимости: стабильные флаги CLI
+> (E6–E9).
+
+| ID | Задача | Детали / приёмка | Размер | Приоритет |
+|---|---|---|---|---|
+| E15-1 | Advanced-панель | все контролы §6.1, зависимости контролов; финальная валидация — `ConvertOptions::validate()` ядра | L | P1 |
+| E15-2 | Тест-таблица маппинга | «контрол UI ↔ флаг CLI ↔ опция core» гоняется в CI; расхождение ломает сборку; новый флаг CLI без маппинга = красная сборка | M | P1 |
+| E15-3 | «Показать команду» | рендер эквивалентной CLI-строки из `ConvertOptions` | S | P1 |
+| E15-4 | SettingsStore | персистентность в `settings.toml`; режим `simple|advanced` запоминается | S | P2 |
+
+---
+
+## E16 — GUI PROD: отчёт, история, локализация (EXTENDED-PROD)
+
+> Источник: [UI-ARCHITECT.md](UI-ARCHITECT.md) §8, §10; [UI-PROMPTS.md](UI-PROMPTS.md) §5.
+
+| ID | Задача | Детали / приёмка | Размер | Приоритет |
+|---|---|---|---|---|
+| E16-1 | Отчёт `--explain` per-file | трассировка детектора в UI: нативное/угаданное/улики; отчёт не блокирует результат | M | P1 |
+| E16-2 | История конвертаций | локальный журнал (вход, выход, статусы, время); открытие результата | M | P2 |
+| E16-3 | Локализация RU/EN | все строки через таблицу ключей; тексты ошибок — через `UiError`-маппинг | M | P2 |
+
+---
+
 ## Зависимости
 
 ```
 E1 (ядро) ──► E2 (декодеры MVP) ──► E3 (эвристики v0) ──► E4 (CLI + корпус)
    │                                                              │
    └────────────► E5 (DocProfile) ──► E6 (детектор v2 + confidence)
-                                          │
-E7 (zip-xml → docx/xlsx) ◄───────────────┘
+                                           │
+E7 (zip-xml → docx/xlsx, пресеты) ◄───────┘
+   │
+   ├──► E13 (GUI MVP: Tauri Simple + установщики CLI + GUI)   [ALPHA, после E7-4]
    │
    └──► E8 (pdf/odt/epub + json/xml + batch + безопасность + логи)
             │
+            ├──► E14 (GUI ALPHA: EventBridge, отмена, бейджи)  [BETA, после E8-10]
+            │
             └──► E9 (rtf/xls/doc + FFI + упаковка + fuzzing)
+                     │
+                     ├──► E15 (GUI BETA: Advanced-панель)       [PROD]
                      │
                      └──► E10 (Maven + SBOM + подписи + калибровка)
                               │
-                              └──► E11 → E12 (по спросу и RFC)
+                              └──► E16 (GUI PROD: отчёт, история, RU/EN) [EXTENDED-PROD]
+                                       │
+                                       └──► E11 → E12 (по спросу и RFC)
 ```
+
+UI-эпики E13–E16 — параллельный трек над тем же ядром: `oryamd-ui` потребляет
+`oryamd-core` напрямую по Rust API ([ADR-0011](adr/ADR-0011-core-gui-split.md)),
+без изменений ядра. Подробные промпты задач — [UI-PROMPTS.md](UI-PROMPTS.md).

@@ -44,6 +44,7 @@
                                             ▲
                         ┌───────────────────┴────────────────────┐
                         │  oryamd-cli (exe)   oryamd-ffi (C ABI) │
+                        │  oryamd-ui (Tauri GUI, in-process)     │
                         │  JNI jar · PyO3 wheel · napi package   │
                         └────────────────────────────────────────┘
 ```
@@ -52,6 +53,12 @@
 представлению (IR — Intermediate Representation)**. Анализ и рендеринг работают
 только с IR и не знают о формате источника. Добавление нового формата = новый
 декодер, остальной конвейер не меняется.
+
+Ядро — встраиваемая библиотека, потребляемая любыми оболочками: CLI, desktop-GUI
+(`oryamd-ui`, Tauri 2, напрямую по Rust API — [ADR-0011](adr/ADR-0011-core-gui-split.md),
+архитектура UI — [UI-ARCHITECT.md](UI-ARCHITECT.md)) и чужими экосистемами через
+C-ABI ([ADR-0008](adr/ADR-0008-ffi-bindings.md)). CLI и UI собирают один и тот
+же объект `ConvertOptions` — поведение не расходится.
 
 Для JSON/XML декодер работает в связке с **табличным маппером** (раздел 8):
 иерархия разворачивается в одну или несколько таблиц `Block::Table` ещё на этапе
@@ -72,19 +79,25 @@ oryamd/
 │   ├── oryamd-jni/         # JNI-обёртка для Java (maven/gradle)
 │   ├── oryamd-py/          # PyO3-обёртка (pip: maturin)
 │   ├── oryamd-napi/        # napi-rs обёртка (npm)
+│   ├── oryamd-ui/          # Tauri 2 desktop-GUI (src-tauri + src; UI-ARCHITECT.md §7)
 │   └── oryamd-cli/         # CLI-приложение (exe-точка входа)
 ├── bindings/
 │   ├── java/               # Maven/Gradle артефакт (jar + нативные либы)
 │   ├── python/             # PyPI-пакет (maturin)
 │   └── node/               # npm-пакет (napi-rs, prebuilt binaries)
 ├── packaging/
-│   ├── wix/                # MSI (WiX Toolset)
-│   ├── appimage/           # Linux AppImage
-│   ├── deb-rpm/            # .deb / .rpm
-│   ├── macos/              # .pkg / .dmg, universal2
-│   └── docker/             # Dockerfile, distroless
-└── .github/workflows/      # release-конвейер (cargo-dist + napi + maturin + jib)
+│   ├── wix/                # MSI (WiX Toolset) — CLI + GUI
+│   ├── appimage/           # Linux AppImage — CLI + GUI
+│   ├── deb-rpm/            # .deb / .rpm — CLI + GUI
+│   ├── macos/              # .pkg / .dmg, universal2 — CLI + GUI
+│   ├── tauri/              # бандл GUI (tauri-bundler), вход в установщики выше
+│   └── docker/             # Dockerfile, distroless — только CLI
+└── .github/workflows/      # release-конвейер (cargo-dist + napi + maturin + jib + tauri)
 ```
+
+Правило состава артефактов ([ADR-0011](adr/ADR-0011-core-gui-split.md)):
+desktop-установщики = CLI + GUI; Docker и библиотеки (crates.io/PyPI/npm/Maven)
+— только ядро, без UI.
 
 ---
 
@@ -547,20 +560,25 @@ oryamd formats                 # список поддерживаемых фо�
 | Целевая платформа | Артефакт | Инструмент |
 |-------------------|----------|-----------|
 | Windows CLI | `oryamd-x86_64-pc-windows-msvc.zip` (+exe) | `cargo-dist` |
-| Windows установщик | `oryamd-setup.msi` | **WiX Toolset** (реестр, PATH, ярлыки, upgrade-код) |
-| Linux | `oryamd-linux-x86_64.tar.gz`, **AppImage**, `.deb`, `.rpm` | cargo-dist + appimage-packaging + cargo-deb / cargo-generate-rpm |
-| macOS | `oryamd-macos-universal2.tar.gz` (x86_64+aarch64), `.pkg`/`.dmg` | lipo / cargo-dist + pkgbuild |
-| Docker | `oryamd:1` — multi-stage, финальный слой `gcr.io/distroless/cc` (~15 МиБ) | Dockerfile в `packaging/docker` |
-| Java | `ai.oryamd:oryamd` на Maven Central | maven-publish workflow (jar + нативные классификаторы) |
-| Python | `oryamd` wheels на PyPI | `maturin build --ci` (maturin-action) |
-| Node | `oryamd` + `@oryamd/*-платформы` на npm | napi-rs CLI (prebuilt binaries) |
-| Rust | crates.io: `oryamd-core`, `oryamd` | `cargo publish` |
+| Windows установщик (CLI + GUI) | `oryamd-setup.msi` | **WiX Toolset** (реестр, PATH, ярлыки, upgrade-код) + tauri-bundler |
+| Linux | `oryamd-linux-x86_64.tar.gz`, **AppImage**, `.deb`, `.rpm` (**CLI + GUI**) | cargo-dist + appimage-packaging + cargo-deb / cargo-generate-rpm + tauri-bundler |
+| macOS | `oryamd-macos-universal2.tar.gz` (x86_64+aarch64), `.pkg`/`.dmg` (**CLI + GUI**) | lipo / cargo-dist + pkgbuild + tauri-bundler |
+| Docker | `oryamd:1` — multi-stage, финальный слой `gcr.io/distroless/cc` (~15 МиБ), **только CLI** | Dockerfile в `packaging/docker` |
+| Java | `ai.oryamd:oryamd` на Maven Central (только ядро) | maven-publish workflow (jar + нативные классификаторы) |
+| Python | `oryamd` wheels на PyPI (только ядро) | `maturin build --ci` (maturin-action) |
+| Node | `oryamd` + `@oryamd/*-платформы` на npm (только ядро) | napi-rs CLI (prebuilt binaries) |
+| Rust | crates.io: `oryamd-core`, `oryamd` (только ядро) | `cargo publish` |
+
+Правило состава артефактов — [ADR-0011](adr/ADR-0011-core-gui-split.md):
+desktop-установщики включают **CLI + GUI (Tauri)**; Docker и библиотечные
+пакеты — только ядро, без UI.
 
 ### Release-конвейер (GitHub Actions)
 
 ```
 tag v1.x.x
   ├── cargo-dist:   сборка CLI для win/linux/mac + msi + appimage + deb/rpm + docker push
+  ├── tauri:        сборка GUI (oryamd-ui) → бандл в установщики msi/appimage/deb/rpm/pkg/dmg
   ├── napi-rs:      сборка нативных либ → npm publish (платформенные пакеты)
   ├── maturin:      wheels для py3.9–3.13 (win/mac/linux, x64+arm64) → PyPI
   ├── JNI:          cargo build --release (jni feature) → jar + классификаторы → Maven Central
@@ -925,11 +943,11 @@ DEBUG/TRACE, в обрезке ≤ 200 байт и с пометкой `truncate
 | Стадия | Цель | Содержание | Критерий выхода (DoD) | Артефакты дистрибуции |
 |---|---|---|---|---|
 | **MVP** | доказать конвейер | A + D из раздела 17: IR, стриминг, рендерер GFM; декодеры txt, csv, html; эвристики заголовков/списков v0; CLI `convert`; golden-корпус v0 (≥ 20 файлов на формат); property-тест потери символов | 1 ГиБ txt/csv → память ≤ 64 МиБ; корпус: 0 потерянных символов; полнота таблиц на txt/csv-корпусе ≥ 70 % | zip/tar.gz-бинарники (3 ОС), `oryamd-core` на crates.io |
-| **ALPHA** | качество структуры | B: `DocProfile` (4.1), каскадный детектор таблиц v2 (5.5), confidence-merge + `--explain` (7.5); zip-xml-движок → декодеры docx, xlsx; пресеты `--preset` (18.5) | корпус: ≥ 85 % полноты таблиц, ≥ 90 % точности заголовков на docx-корпусе; CI-гейт по golden-файлам | + GitHub Releases, `oryamd` на crates.io |
-| **BETA** | широта форматов | pdf (постранично + координатный детектор), odt, epub («строка конфигурации» поверх zip-xml-движка); полный табличный маппинг json/xml (child-table, чанки, `--stream-strict`); batch-режим; восстановление после ошибок (раздел 14); лимиты безопасности (раздел 15) | все 13 форматов конвертируют корпус без падений; benchmark-джоба в CI; ошибки JSON/XML → skip + warning | + AppImage, .deb, .rpm |
-| **PROD** | v1.0 — рабочий инструмент | rtf, xls, doc (собственный экстрактор); C-ABI → PyO3 (pip) и napi-rs (npm); MSI, pkg/dmg, Docker distroless; fuzzing json/zip/xml/pdf; достижение целей производительности раздела 13 | цели раздела 13 выполнены; 24 ч fuzzing без crash; wheels/npm на всех платформах | полная матрица раздела 12 без Maven: exe/msi/AppImage/deb/rpm/pkg/Docker/PyPI/npm/crates.io |
-| **EXTENDED-PROD** | экосистема и доверие | JNI → Maven Central; SBOM (cargo-auditable), подписи (cosign/minisign), воспроизводимые сборки; `--frontmatter`, `--image-mode=extract`, профили commonmark/github; `--table-range` ручная разметка; калибровка эвристик на публичном корпусе | артефакты подписаны и воспроизводимы; Maven Central: `ai.oryamd:oryamd`; метрики корпуса опубликованы | + Maven-артефакты, SBOM/checksums/подписи |
-| **FUTURE** | расширение скоупа | OCR сканированных PDF (`--ocr` — точка расширения из раздела 19); WASM-сборка (браузер/edge); источники `HttpStream`/URL; извлечение сносок и комментариев docx; multi-sheet xlsx → связанные документы; динамические декодеры-плагины | каждая фича — за feature-флагом, ядро не тяжелеет | + WASM-пакет, каналы pre-release |
+| **ALPHA** | качество структуры | B: `DocProfile` (4.1), каскадный детектор таблиц v2 (5.5), confidence-merge + `--explain` (7.5); zip-xml-движок → декодеры docx, xlsx; пресеты `--preset` (18.5); **UI-MVP: Tauri Simple-режим** ([ADR-0011](adr/ADR-0011-core-gui-split.md), [UI-ARCHITECT.md](UI-ARCHITECT.md)) — стартует сразу после E7-4 (пресеты) | корпус: ≥ 85 % полноты таблиц, ≥ 90 % точности заголовков на docx-корпусе; CI-гейт по golden-файлам; UI-сценарий «перетащил файлы → конвертировать → `.md` рядом → сводка» работает на 3 ОС | + GitHub Releases, `oryamd` на crates.io, установщики (CLI + GUI) |
+| **BETA** | широта форматов | pdf (постранично + координатный детектор), odt, epub («строка конфигурации» поверх zip-xml-движка); полный табличный маппинг json/xml (child-table, чанки, `--stream-strict`); batch-режим; восстановление после ошибок (раздел 14); лимиты безопасности (раздел 15); **UI-ALPHA: прогресс per-file, отмена, бейджи предупреждений, DocProfile-tuning** | все 13 форматов конвертируют корпус без падений; benchmark-джоба в CI; ошибки JSON/XML → skip + warning; отмена в UI не оставляет частичных файлов | + AppImage, .deb, .rpm (CLI + GUI) |
+| **PROD** | v1.0 — рабочий инструмент | rtf, xls, doc (собственный экстрактор); C-ABI → PyO3 (pip) и napi-rs (npm); MSI, pkg/dmg (CLI + GUI), Docker distroless (только CLI); fuzzing json/zip/xml/pdf; достижение целей производительности раздела 13; **UI-BETA: Advanced-панель, маппинг контролов ↔ флаги CLI, «показать команду»** | цели раздела 13 выполнены; 24 ч fuzzing без crash; wheels/npm на всех платформах; тест-таблица маппинга UI ↔ CLI зелёная | полная матрица раздела 12 без Maven: exe/msi/AppImage/deb/rpm/pkg/Docker/PyPI/npm/crates.io |
+| **EXTENDED-PROD** | экосистема и доверие | JNI → Maven Central; SBOM (cargo-auditable), подписи (cosign/minisign), воспроизводимые сборки; `--frontmatter`, `--image-mode=extract`, профили commonmark/github; `--table-range` ручная разметка; калибровка эвристик на публичном корпусе; **UI-PROD: отчёт `--explain` per-file, история конвертаций, локализация RU/EN** | артефакты подписаны и воспроизводимы; Maven Central: `ai.oryamd:oryamd`; метрики корпуса опубликованы | + Maven-артефакты, SBOM/checksums/подписи |
+| **FUTURE** | расширение скоупа | OCR сканированных PDF (`--ocr` — точка расширения из раздела 19); WASM-сборка (браузер/edge); источники `HttpStream`/URL; извлечение сносок и комментариев docx; multi-sheet xlsx → связанные документы; динамические декодеры-плагины; **UI-EXTENDED: WASM-версия simple-режима, автообновления GUI** | каждая фича — за feature-флагом, ядро не тяжелеет | + WASM-пакет, каналы pre-release |
 | **EXTENDED-FUTURE** | стратегические направления | семантический слой для RAG/LLM: чанкинг по заголовкам с метаданными (`--chunk-by-heading`); ML-детектор таблиц, обученный на корпусе; серверный режим (REST/gRPC); `oryamd diff` — дифф двух конвертаций; DSL community-декодеров; коннекторы S3/GDrive; обратная конвертация md → docx | отдельный RFC на каждое направление; в ядро попадает только с метриками | по мере RFC |
 
 Связь стадий с анализом: **MVP–ALPHA** — умножающие механизмы 1–5 из раздела 19
