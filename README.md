@@ -1,1 +1,41 @@
 # OryaMD
+
+**One Rust engine that turns 13 document formats — xls, docx, doc, xlsx, pdf, txt, odt, csv, rtf, epub, html, xml, json — into clean Markdown: streaming, parallel, with explainable structure detection.**
+
+[![Rust](https://img.shields.io/badge/rust-2021%20edition-dea584)](analytics/ARCHITECT.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Status](https://img.shields.io/badge/status-architecture%20%26%20roadmap%20%7C%20pre--implementation-FFB347)](analytics/ROADMAP.md)
+[![Formats](https://img.shields.io/badge/formats-13%20in%20%2F%20Markdown%20out-blueviolet)](analytics/ARCHITECT.md)
+[![Docs](https://img.shields.io/badge/docs-ARCHITECT%20%7C%20ROADMAP%20%7C%20BACKLOG%20%7C%2010%20ADRs-success)](analytics/)
+[![GitHub stars](https://img.shields.io/github/stars/Reider85/OryaMD?style=social)](https://github.com/Reider85/OryaMD/stargazers)
+
+---
+
+## Why you should care
+
+- **Any file size, tiny memory** — nothing is ever loaded whole: mmap + chunked readers + bounded channels with backpressure; a 1 GiB txt/csv converts within ≤ 64 MiB of RAM
+- **Heuristics are not a black box** — native document structure wins when it is sane, broken markup becomes evidence; every decision carries confidence + machine-readable evidence (`oryamd detect --explain`)
+- **JSON/XML become real tables** — arrays of records → GFM tables, nesting → child tables with FK columns, streamed row-chunk by row-chunk
+- **13 formats, one pipeline** — every decoder reduces its format to a single IR; adding a format never touches the analyzer or renderer
+- **Fast by construction** — heuristic escalation cascade (cheap filters first, X-coordinate clustering only for survivors), zero-copy parsing, rayon parallelism, deterministic output
+- **Ship everywhere** — one C-ABI core behind CLI (exe/msi/AppImage/pkg/Docker) and bindings for cargo, Maven/Gradle, pip, npm
+- **Priorities are quantified** — TRIZ contradiction analysis + two Pareto passes decide what gets built first: 80 % of the value from 20 % of the mechanisms
+
+## Planned usage
+
+```bash
+oryamd convert report.docx -o report.md
+oryamd convert ./exports --recursive --parallel 8
+oryamd convert api.json --nested=child-table
+oryamd detect scan.pdf --explain
+```
+
+> **Design stage.** The architecture spec, roadmap, backlog and ADRs are ready; implementation starts at the MVP milestone — see [ROADMAP](analytics/ROADMAP.md).
+
+## Learn more
+
+**The full architecture — IR, streaming pipeline, heuristics, tabular JSON/XML mapping, TRIZ and Pareto analysis — lives in [`analytics/ARCHITECT.md`](analytics/ARCHITECT.md).**
+
+[Architecture](analytics/ARCHITECT.md) · [Roadmap](analytics/ROADMAP.md) · [Backlog](analytics/BACKLOG.md) · [ADRs](analytics/adr/) · [License](LICENSE)
+
+**Star it · Fork it · Read the spec · Turn everything into Markdown.**
