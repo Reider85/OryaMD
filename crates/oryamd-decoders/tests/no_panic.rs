@@ -1,7 +1,9 @@
 //! No-panic coverage for malformed and truncated inputs across MVP formats.
 
 use oryamd_core::{ByteSource, DecodeCfg};
-use oryamd_decoders::{classify_head, detect_format, Decoder, DecoderRegistry, TxtDecoder};
+use oryamd_decoders::{
+    classify_head, detect_format, CsvDecoder, Decoder, DecoderRegistry, TxtDecoder,
+};
 use proptest::prelude::*;
 
 proptest! {
@@ -28,7 +30,12 @@ proptest! {
         bytes in prop::collection::vec(any::<u8>(), 0..2048)
     ) {
         let cfg = DecodeCfg::default();
-        if let Ok(stream) = TxtDecoder::new().decode(ByteSource::from_cursor(bytes), &cfg) {
+        if let Ok(stream) = TxtDecoder::new().decode(ByteSource::from_cursor(bytes.clone()), &cfg) {
+            for event in stream {
+                let _ = event;
+            }
+        }
+        if let Ok(stream) = CsvDecoder::new().decode(ByteSource::from_cursor(bytes), &cfg) {
             for event in stream {
                 let _ = event;
             }
@@ -50,6 +57,13 @@ fn truncated_samples_never_panic() {
             let _ = classify_head(head, Some("txt"));
             if let Ok(stream) =
                 TxtDecoder::new().decode(ByteSource::from_cursor(head.to_vec()), &cfg)
+            {
+                for event in stream {
+                    let _ = event;
+                }
+            }
+            if let Ok(stream) =
+                CsvDecoder::new().decode(ByteSource::from_cursor(head.to_vec()), &cfg)
             {
                 for event in stream {
                     let _ = event;

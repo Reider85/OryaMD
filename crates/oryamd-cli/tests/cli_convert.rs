@@ -58,20 +58,30 @@ fn missing_input_is_an_io_error() {
 }
 
 #[test]
-fn stub_decoder_reports_to_stderr_for_both_thread_counts() {
+fn csv_conversion_is_deterministic_across_thread_counts() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("input.csv");
     std::fs::write(&path, "a,b\nc,d\n").expect("write input");
     let path = path.to_str().expect("utf-8 path");
+    let binary = assert_cmd::cargo_bin!("oryamd");
+    let expected = "| a | b |\n| --- | --- |\n| c | d |\n";
 
+    let mut outputs = Vec::new();
     for threads in ["1", "4"] {
-        binary()
+        let output = std::process::Command::new(binary)
             .args(["convert", path, "--threads", threads])
-            .assert()
-            .code(1)
-            .stdout("")
-            .stderr(contains("E2"));
+            .output()
+            .expect("run binary");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("E2"));
+        outputs.push(output.stdout);
     }
+    assert_eq!(outputs[0], outputs[1]);
 }
 
 #[test]
