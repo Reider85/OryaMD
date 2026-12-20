@@ -12,6 +12,7 @@
 pub mod error;
 pub mod ir;
 pub mod options;
+pub mod render;
 pub mod source;
 
 pub use error::{
@@ -26,6 +27,7 @@ pub use options::{
     ConvertOptions, DecodeCfg, DetectCfg, DetectMode, EncodingChoice, FileFormat, Format,
     OutputTarget,
 };
+pub use render::{render, RenderStats};
 pub use source::{ByteSource, PeekRead};
 
 /// Default size of a read buffer (4 MiB).

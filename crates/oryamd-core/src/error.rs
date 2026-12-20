@@ -99,6 +99,12 @@ pub enum RenderError {
     Protocol(String),
 }
 
+impl From<io::Error> for RenderError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(IoError::from(error))
+    }
+}
+
 /// Failure while orchestrating the pipeline.
 #[derive(Debug, Error)]
 pub enum PipelineError {

@@ -1,0 +1,1149 @@
+//! Streaming GFM Markdown renderer.
+//!
+//! [`render`] consumes an [`IrStream`] event by event and writes GFM Markdown
+//! to the destination immediately: it never collects the document and never
+//! flushes a writer it does not own. Blocks are separated by exactly one blank
+//! line, a non-empty document ends with exactly one `\n` and an empty document
+//! produces empty output. Chunks of one streamed table are glued into a single
+//! table without repeated headers or blank lines between chunks; the chunk
+//! protocol is validated with [`TableChunkValidator`] and violations are
+//! reported as [`RenderError::Protocol`].
+//!
+//! Escaping inserts backslashes and never removes source characters: `\\`,
+//! `*`, `_`, `|`, `<` and `>` are escaped in text everywhere, while `#` is
+//! escaped only at the start of a line or cell where it would open an ATX
+//! heading. Inside table cells a `|` in inline code is escaped too.
+
+use std::io::Write;
+
+use crate::error::{DecodeError, RenderError};
+use crate::ir::{
+    Align, AnnotationValue, Annotations, Block, BlockKind, IrEvent, ListItem, Span,
+    TableChunkValidator, ANNOTATION_HAS_HEADER,
+};
+use crate::IrStream;
+
+/// Counters produced by a successful [`render`] run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    /// Number of [`IrEvent::Block`] events consumed.
+    pub blocks: u64,
+    /// Number of tables: complete [`BlockKind::Table`] blocks plus streamed
+    /// tables counted at their first [`crate::ir::TableChunk`].
+    pub tables: u64,
+    /// Number of table data rows written across all tables.
+    pub table_rows: u64,
+    /// Number of bytes written to the destination, including separators.
+    pub bytes_written: u64,
+}
+
+/// Renders an IR event stream as GFM Markdown.
+///
+/// Events are consumed lazily: the bytes of an event reach `out` before the
+/// next event is pulled from `input`. Only reusable buffers sized for one
+/// event are kept. A table whose header is absent (empty `header` or
+/// `has_header = false`) is emitted with a row of empty header cells followed
+/// by the delimiter row; if such a table still carries header spans, they are
+/// written as its first data row so that no source characters are lost.
+/// An entirely empty table produces no output.
+pub fn render(input: IrStream, out: &mut dyn Write) -> Result<RenderStats, RenderError> {
+    let mut stats = RenderStats::default();
+    let mut validator = TableChunkValidator::new();
+    let mut pending_separator = false;
+    let mut open_table_width = 0usize;
+    let mut event_buf = String::new();
+    let mut line_buf = String::new();
+
+    for event in input {
+        let event = event.map_err(map_decode_error)?;
+        validator.validate(&event).map_err(map_decode_error)?;
+
+        let continuation = matches!(&event, IrEvent::TableChunk(chunk) if !chunk.is_first);
+        event_buf.clear();
+        match &event {
+            IrEvent::Block(block) => {
+                stats.blocks += 1;
+                if let BlockKind::Table { rows, .. } = &block.kind {
+                    stats.tables += 1;
+                    stats.table_rows += rows.len() as u64;
+                }
+                render_block(block, &mut event_buf);
+            }
+            IrEvent::TableChunk(chunk) => {
+                if chunk.is_first {
+                    stats.tables += 1;
+                    open_table_width = table_width(&chunk.header, &chunk.align, &chunk.rows);
+                    let header_present =
+                        header_is_recognized(&chunk.annotations) && !chunk.header.is_empty();
+                    render_table_head(
+                        &chunk.header,
+                        &chunk.align,
+                        open_table_width,
+                        header_present,
+                        &mut event_buf,
+                    );
+                    if !header_present && !chunk.header.is_empty() {
+                        render_row(&chunk.header, open_table_width, &mut event_buf);
+                    }
+                }
+                for row in &chunk.rows {
+                    render_row(row, open_table_width, &mut event_buf);
+                }
+                stats.table_rows += chunk.rows.len() as u64;
+            }
+        }
+
+        if event_buf.is_empty() {
+            continue;
+        }
+        line_buf.clear();
+        if pending_separator && !continuation {
+            line_buf.push('\n');
+        }
+        line_buf.push_str(&event_buf);
+        write_all(out, &mut stats, &line_buf)?;
+        pending_separator = !matches!(&event, IrEvent::TableChunk(chunk) if !chunk.is_last);
+    }
+
+    validator.finish().map_err(map_decode_error)?;
+    Ok(stats)
+}
+
+fn map_decode_error(error: DecodeError) -> RenderError {
+    match error {
+        DecodeError::Io(io) => RenderError::Io(io),
+        DecodeError::Protocol(message) => RenderError::Protocol(message),
+        other => RenderError::Protocol(other.to_string()),
+    }
+}
+
+fn write_all(out: &mut dyn Write, stats: &mut RenderStats, bytes: &str) -> Result<(), RenderError> {
+    out.write_all(bytes.as_bytes())?;
+    stats.bytes_written += bytes.len() as u64;
+    Ok(())
+}
+
+fn render_block(block: &Block, buf: &mut String) {
+    match &block.kind {
+        BlockKind::Heading { level, spans } => {
+            let level = (*level).clamp(1, 6);
+            for _ in 0..level {
+                buf.push('#');
+            }
+            buf.push(' ');
+            render_spans(spans, buf, false, false);
+        }
+        BlockKind::Paragraph { spans } => {
+            render_spans(spans, buf, true, false);
+        }
+        BlockKind::Table {
+            header,
+            rows,
+            align,
+        } => {
+            let width = table_width(header, align, rows);
+            if width > 0 {
+                let header_present = header_is_recognized(&block.annotations) && !header.is_empty();
+                render_table_head(header, align, width, header_present, buf);
+                if !header_present && !header.is_empty() {
+                    render_row(header, width, buf);
+                }
+                for row in rows {
+                    render_row(row, width, buf);
+                }
+            }
+            return;
+        }
+        BlockKind::List {
+            ordered,
+            start,
+            items,
+        } => {
+            let mut number = *start;
+            for item in items {
+                render_list_item(item, *ordered, number, buf);
+                if *ordered {
+                    number = number.saturating_add(1);
+                }
+            }
+            return;
+        }
+        BlockKind::CodeBlock { lang, text } => {
+            let fence_len = max_backtick_run(text).saturating_add(1).max(3);
+            let fence = "`".repeat(fence_len);
+            buf.push_str(&fence);
+            if let Some(lang) = lang {
+                buf.push_str(lang);
+            }
+            buf.push('\n');
+            push_normalized_lf(text, buf);
+            if !buf.ends_with('\n') {
+                buf.push('\n');
+            }
+            buf.push_str(&fence);
+        }
+        BlockKind::Quote { blocks } => {
+            let mut inner = String::new();
+            render_separated_blocks(blocks, &mut inner);
+            let body = inner.strip_suffix('\n').unwrap_or(&inner);
+            if body.is_empty() {
+                buf.push('>');
+            } else {
+                for line in body.split('\n') {
+                    if line.is_empty() {
+                        buf.push('>');
+                    } else {
+                        buf.push_str("> ");
+                        buf.push_str(line);
+                    }
+                    buf.push('\n');
+                }
+                if buf.ends_with('\n') {
+                    buf.pop();
+                }
+            }
+        }
+        BlockKind::Rule => buf.push_str("---"),
+        BlockKind::Image { src, alt } => {
+            buf.push_str("![");
+            buf.push_str(alt);
+            buf.push_str("](");
+            buf.push_str(src);
+            buf.push(')');
+        }
+        BlockKind::Unknown { raw, hint: _ } => {
+            if !raw.is_empty() {
+                buf.push_str(raw);
+                if !raw.ends_with('\n') {
+                    buf.push('\n');
+                }
+                return;
+            }
+            return;
+        }
+    }
+    buf.push('\n');
+}
+
+fn render_separated_blocks(blocks: &[Block], buf: &mut String) {
+    for (index, block) in blocks.iter().enumerate() {
+        if index > 0 {
+            buf.push('\n');
+        }
+        render_block(block, buf);
+    }
+}
+
+fn render_list_item(item: &ListItem, ordered: bool, number: u32, buf: &mut String) {
+    let indent = "  ".repeat(usize::from(item.depth));
+    buf.push_str(&indent);
+    match item.task {
+        Some(true) => buf.push_str("- [x] "),
+        Some(false) => buf.push_str("- [ ] "),
+        None if ordered => {
+            buf.push_str(&number.to_string());
+            buf.push_str(". ");
+        }
+        None => buf.push_str("- "),
+    }
+
+    let mut blocks = item.blocks.iter();
+    let inlined = match item.blocks.first() {
+        Some(Block {
+            kind: BlockKind::Paragraph { spans },
+            ..
+        }) => {
+            render_spans(spans, buf, false, false);
+            true
+        }
+        _ => false,
+    };
+    buf.push('\n');
+    if inlined {
+        blocks.next();
+    }
+
+    let content_indent = "  ".repeat(usize::from(item.depth) + 1);
+    for block in blocks {
+        if matches!(block.kind, BlockKind::List { .. }) {
+            render_block(block, buf);
+            continue;
+        }
+        let mut nested = String::new();
+        render_block(block, &mut nested);
+        push_indented(&nested, &content_indent, buf);
+    }
+}
+
+fn push_indented(text: &str, indent: &str, buf: &mut String) {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for line in body.split('\n') {
+        if line.is_empty() {
+            buf.push('\n');
+        } else {
+            buf.reserve(indent.len() + line.len() + 1);
+            buf.push_str(indent);
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+}
+
+fn render_spans(spans: &[Span], buf: &mut String, at_line_start: bool, in_cell: bool) -> bool {
+    let mut at_line_start = at_line_start;
+    for span in spans {
+        at_line_start = render_span(span, buf, at_line_start, in_cell);
+    }
+    at_line_start
+}
+
+fn render_span(span: &Span, buf: &mut String, at_line_start: bool, in_cell: bool) -> bool {
+    match span {
+        Span::Text(text) => {
+            push_escaped_text(text, buf, at_line_start);
+            text.ends_with('\n')
+        }
+        Span::Code(code) => {
+            render_code_span(code, in_cell, buf);
+            code.ends_with('\n')
+        }
+        Span::Bold(inner) => {
+            buf.push_str("**");
+            let end = render_spans(inner, buf, at_line_start, in_cell);
+            buf.push_str("**");
+            end
+        }
+        Span::Italic(inner) => {
+            buf.push('*');
+            let end = render_spans(inner, buf, at_line_start, in_cell);
+            buf.push('*');
+            end
+        }
+        Span::Link { href, spans } => {
+            buf.push('[');
+            let end = render_spans(spans, buf, at_line_start, in_cell);
+            buf.push_str("](");
+            buf.push_str(href);
+            buf.push(')');
+            end
+        }
+    }
+}
+
+fn push_escaped_text(text: &str, buf: &mut String, at_line_start: bool) {
+    let mut line_start = at_line_start;
+    for ch in text.chars() {
+        let escape = match ch {
+            '\\' | '*' | '_' | '|' | '<' | '>' => true,
+            '#' => line_start,
+            _ => false,
+        };
+        if escape {
+            buf.push('\\');
+        }
+        buf.push(ch);
+        line_start = ch == '\n';
+    }
+}
+
+fn render_code_span(code: &str, in_cell: bool, buf: &mut String) {
+    if in_cell && code.contains('|') {
+        push_fenced_code_span(&code.replace('|', "\\|"), buf);
+    } else {
+        push_fenced_code_span(code, buf);
+    }
+}
+
+fn push_fenced_code_span(content: &str, buf: &mut String) {
+    let run = max_backtick_run(content);
+    if run == 0 {
+        buf.push('`');
+        buf.push_str(content);
+        buf.push('`');
+    } else {
+        let fence = "`".repeat(run + 1);
+        buf.push_str(&fence);
+        buf.push(' ');
+        buf.push_str(content);
+        buf.push(' ');
+        buf.push_str(&fence);
+    }
+}
+
+fn max_backtick_run(text: &str) -> usize {
+    let mut max = 0usize;
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            current += 1;
+            max = max.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    max
+}
+
+fn push_normalized_lf(text: &str, buf: &mut String) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                buf.push('\n');
+            }
+            other => buf.push(other),
+        }
+    }
+}
+
+fn table_width(header: &[Span], align: &[Align], rows: &[Vec<Span>]) -> usize {
+    let width = header.len().max(align.len());
+    rows.iter().fold(width, |acc, row| acc.max(row.len()))
+}
+
+fn header_is_recognized(annotations: &Annotations) -> bool {
+    !matches!(
+        annotations.get(ANNOTATION_HAS_HEADER),
+        Some(AnnotationValue::Bool(false))
+    )
+}
+
+fn render_table_head(
+    header: &[Span],
+    align: &[Align],
+    width: usize,
+    header_present: bool,
+    buf: &mut String,
+) {
+    if width == 0 {
+        return;
+    }
+    if header_present {
+        render_row(header, width, buf);
+    } else {
+        render_row(&[], width, buf);
+    }
+    render_delimiter(align, width, buf);
+}
+
+fn render_row(cells: &[Span], width: usize, buf: &mut String) {
+    buf.push('|');
+    for index in 0..width {
+        buf.push(' ');
+        if let Some(cell) = cells.get(index) {
+            render_span(cell, buf, true, true);
+        }
+        buf.push(' ');
+        buf.push('|');
+    }
+    buf.push('\n');
+}
+
+fn render_delimiter(align: &[Align], width: usize, buf: &mut String) {
+    buf.push('|');
+    for index in 0..width {
+        let cell = match align.get(index) {
+            Some(Align::Left) => " :--- ",
+            Some(Align::Center) => " :---: ",
+            Some(Align::Right) => " ---: ",
+            _ => " --- ",
+        };
+        buf.push_str(cell);
+        buf.push('|');
+    }
+    buf.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::error::IoError;
+    use crate::ir::{Annotations, SourceKind, TableChunk};
+
+    fn ok_event(event: IrEvent) -> Result<IrEvent, DecodeError> {
+        Ok(event)
+    }
+
+    fn block(kind: BlockKind) -> Block {
+        Block::new(kind, SourceKind::Raw)
+    }
+
+    fn para(text: &str) -> Block {
+        block(BlockKind::Paragraph {
+            spans: vec![Span::Text(text.into())],
+        })
+    }
+
+    fn text_spans(values: &[&str]) -> Vec<Span> {
+        values.iter().map(|v| Span::Text((*v).into())).collect()
+    }
+
+    fn rows(values: &[&[&str]]) -> Vec<Vec<Span>> {
+        values.iter().map(|row| text_spans(row)).collect()
+    }
+
+    fn chunk(
+        table_id: u64,
+        first: bool,
+        last: bool,
+        header: &[&str],
+        table_rows: &[&[&str]],
+    ) -> IrEvent {
+        IrEvent::TableChunk(TableChunk {
+            table_id,
+            source: SourceKind::Native,
+            header: text_spans(header),
+            rows: rows(table_rows),
+            align: vec![Align::None; header.len()],
+            is_first: first,
+            is_last: last,
+            annotations: Annotations::new(),
+        })
+    }
+
+    fn render_events(events: Vec<IrEvent>) -> (String, RenderStats) {
+        let mut output = Vec::new();
+        let stats = render(Box::new(events.into_iter().map(ok_event)), &mut output)
+            .expect("rendering test events must succeed");
+        (
+            String::from_utf8(output).expect("markdown must be utf8"),
+            stats,
+        )
+    }
+
+    #[test]
+    fn golden_renders_every_block_kind_and_span() {
+        let all_spans = vec![
+            Span::Text("a".into()),
+            Span::Bold(vec![Span::Text("b".into())]),
+            Span::Italic(vec![Span::Text("c".into())]),
+            Span::Code("d".into()),
+            Span::Link {
+                href: "u".into(),
+                spans: vec![Span::Text("e".into())],
+            },
+        ];
+        let nested = BlockKind::List {
+            ordered: false,
+            start: 1,
+            items: vec![
+                ListItem {
+                    depth: 0,
+                    task: None,
+                    blocks: vec![para("a")],
+                },
+                ListItem {
+                    depth: 1,
+                    task: None,
+                    blocks: vec![para("b")],
+                },
+            ],
+        };
+        let item_with_nested_list = BlockKind::List {
+            ordered: false,
+            start: 1,
+            items: vec![ListItem {
+                depth: 0,
+                task: None,
+                blocks: vec![
+                    para("foo"),
+                    block(BlockKind::List {
+                        ordered: false,
+                        start: 1,
+                        items: vec![ListItem {
+                            depth: 1,
+                            task: None,
+                            blocks: vec![para("bar")],
+                        }],
+                    }),
+                ],
+            }],
+        };
+        let task_list = BlockKind::List {
+            ordered: false,
+            start: 1,
+            items: vec![
+                ListItem {
+                    depth: 0,
+                    task: Some(false),
+                    blocks: vec![para("todo")],
+                },
+                ListItem {
+                    depth: 0,
+                    task: Some(true),
+                    blocks: vec![para("done")],
+                },
+            ],
+        };
+        let ordered_list = BlockKind::List {
+            ordered: true,
+            start: 3,
+            items: vec![para("x"), para("y")]
+                .into_iter()
+                .map(|block_| ListItem {
+                    depth: 0,
+                    task: None,
+                    blocks: vec![block_],
+                })
+                .collect(),
+        };
+        let table = BlockKind::Table {
+            header: text_spans(&["A", "B", "C", "D"]),
+            rows: rows(&[&["1", "2", "3", "4"]]),
+            align: vec![Align::None, Align::Left, Align::Center, Align::Right],
+        };
+        let headerless_table = BlockKind::Table {
+            header: Vec::new(),
+            rows: rows(&[&["a", "b"]]),
+            align: vec![Align::None, Align::None],
+        };
+        let mut unrecognized_header = Block::new(
+            BlockKind::Table {
+                header: text_spans(&["x", "y"]),
+                rows: rows(&[&["1", "2"]]),
+                align: vec![Align::None, Align::None],
+            },
+            SourceKind::Detected,
+        );
+        unrecognized_header
+            .annotations
+            .insert(ANNOTATION_HAS_HEADER.into(), AnnotationValue::Bool(false));
+
+        let cases: Vec<(Block, &str)> = vec![
+            (
+                block(BlockKind::Heading {
+                    level: 1,
+                    spans: text_spans(&["Title"]),
+                }),
+                "# Title\n",
+            ),
+            (
+                block(BlockKind::Heading {
+                    level: 0,
+                    spans: text_spans(&["Title"]),
+                }),
+                "# Title\n",
+            ),
+            (
+                block(BlockKind::Heading {
+                    level: 9,
+                    spans: text_spans(&["Title"]),
+                }),
+                "###### Title\n",
+            ),
+            (
+                block(BlockKind::Paragraph { spans: all_spans }),
+                "a**b***c*`d`[e](u)\n",
+            ),
+            (para("hello"), "hello\n"),
+            (block(BlockKind::Rule), "---\n"),
+            (
+                block(BlockKind::Image {
+                    src: "a.png".into(),
+                    alt: "pic".into(),
+                }),
+                "![pic](a.png)\n",
+            ),
+            (
+                block(BlockKind::Unknown {
+                    raw: "%% raw %%".into(),
+                    hint: Some("h".into()),
+                }),
+                "%% raw %%\n",
+            ),
+            (
+                block(BlockKind::Unknown {
+                    raw: "line\n".into(),
+                    hint: None,
+                }),
+                "line\n",
+            ),
+            (
+                block(BlockKind::Unknown {
+                    raw: String::new(),
+                    hint: None,
+                }),
+                "",
+            ),
+            (
+                block(BlockKind::CodeBlock {
+                    lang: Some("rust".into()),
+                    text: "fn main() {}".into(),
+                }),
+                "```rust\nfn main() {}\n```\n",
+            ),
+            (
+                block(BlockKind::CodeBlock {
+                    lang: None,
+                    text: "```\ninner\n".into(),
+                }),
+                "````\n```\ninner\n````\n",
+            ),
+            (
+                block(BlockKind::Quote {
+                    blocks: vec![para("q"), block(BlockKind::Rule)],
+                }),
+                "> q\n>\n> ---\n",
+            ),
+            (block(BlockKind::Quote { blocks: Vec::new() }), ">\n"),
+            (block(nested), "- a\n  - b\n"),
+            (block(item_with_nested_list), "- foo\n  - bar\n"),
+            (block(task_list), "- [ ] todo\n- [x] done\n"),
+            (block(ordered_list), "3. x\n4. y\n"),
+            (
+                block(table),
+                "| A | B | C | D |\n| --- | :--- | :---: | ---: |\n| 1 | 2 | 3 | 4 |\n",
+            ),
+            (
+                block(headerless_table),
+                "|  |  |\n| --- | --- |\n| a | b |\n",
+            ),
+            (
+                unrecognized_header,
+                "|  |  |\n| --- | --- |\n| x | y |\n| 1 | 2 |\n",
+            ),
+            (
+                block(BlockKind::Table {
+                    header: Vec::new(),
+                    rows: Vec::new(),
+                    align: Vec::new(),
+                }),
+                "",
+            ),
+            (
+                block(BlockKind::Paragraph {
+                    spans: vec![Span::Text("\\ * _ | # < > C#".into())],
+                }),
+                "\\\\ \\* \\_ \\| # \\< \\> C#\n",
+            ),
+            (
+                block(BlockKind::Paragraph {
+                    spans: vec![Span::Text("# heading".into())],
+                }),
+                "\\# heading\n",
+            ),
+            (
+                block(BlockKind::Paragraph {
+                    spans: vec![Span::Text("a\n# b".into())],
+                }),
+                "a\n\\# b\n",
+            ),
+            (
+                block(BlockKind::Table {
+                    header: text_spans(&["a|b"]),
+                    rows: rows(&[&["c"]]),
+                    align: vec![Align::None],
+                }),
+                "| a\\|b |\n| --- |\n| c |\n",
+            ),
+            (
+                block(BlockKind::Table {
+                    header: text_spans(&["x"]),
+                    rows: rows(&[&["`a|b`"]]),
+                    align: vec![Align::None],
+                }),
+                "| x |\n| --- |\n| `a\\|b` |\n",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let (output, _) = render_events(vec![IrEvent::Block(input.clone())]);
+            assert_eq!(output, expected, "wrong output for block {input:?}");
+        }
+    }
+
+    #[test]
+    fn blocks_are_separated_by_one_blank_line_and_end_with_one_newline() {
+        let (output, _) = render_events(vec![
+            IrEvent::Block(para("one")),
+            IrEvent::Block(para("two")),
+            IrEvent::Block(block(BlockKind::Rule)),
+        ]);
+        assert_eq!(output, "one\n\ntwo\n\n---\n");
+
+        let (output, _) = render_events(vec![
+            IrEvent::Block(block(BlockKind::Unknown {
+                raw: String::new(),
+                hint: None,
+            })),
+            IrEvent::Block(para("real")),
+        ]);
+        assert_eq!(output, "real\n");
+    }
+
+    #[test]
+    fn three_chunks_render_identically_to_a_complete_table() {
+        let complete = IrEvent::Block(block(BlockKind::Table {
+            header: text_spans(&["h1", "h2"]),
+            rows: rows(&[&["1", "2"], &["3", "4"], &["5", "6"]]),
+            align: vec![Align::None, Align::None],
+        }));
+        let chunks = vec![
+            chunk(0, true, false, &["h1", "h2"], &[&["1", "2"]]),
+            chunk(0, false, false, &["h1", "h2"], &[&["3", "4"]]),
+            chunk(0, false, true, &["h1", "h2"], &[&["5", "6"]]),
+        ];
+
+        let (whole, whole_stats) = render_events(vec![complete]);
+        let (streamed, streamed_stats) = render_events(chunks);
+        assert_eq!(streamed, whole);
+        assert_eq!(streamed_stats.tables, whole_stats.tables);
+        assert_eq!(streamed_stats.table_rows, whole_stats.table_rows);
+        assert_eq!(streamed_stats.bytes_written, whole_stats.bytes_written);
+        assert_eq!(whole_stats.blocks, 1);
+        assert_eq!(streamed_stats.blocks, 0);
+    }
+
+    #[test]
+    fn multiple_chunked_tables_are_separated_by_one_blank_line() {
+        let events = vec![
+            chunk(0, true, true, &["h1"], &[&["a"]]),
+            IrEvent::Block(block(BlockKind::Rule)),
+            chunk(1, true, true, &["h2"], &[&["b"]]),
+        ];
+        let (output, stats) = render_events(events);
+        assert_eq!(
+            output,
+            "| h1 |\n| --- |\n| a |\n\n---\n\n| h2 |\n| --- |\n| b |\n"
+        );
+        assert_eq!(stats.tables, 2);
+        assert_eq!(stats.table_rows, 2);
+    }
+
+    #[test]
+    fn chunk_protocol_violations_become_render_errors() {
+        let invalid_sequences: Vec<Vec<IrEvent>> = vec![
+            vec![chunk(0, false, true, &["a"], &[&["1"]])],
+            vec![
+                chunk(0, true, false, &["a"], &[&["1"]]),
+                chunk(0, true, true, &["a"], &[&["2"]]),
+            ],
+            vec![
+                chunk(0, true, false, &["a"], &[&["1"]]),
+                chunk(0, false, true, &["b"], &[&["2"]]),
+            ],
+            vec![
+                chunk(0, true, false, &["a"], &[&["1"]]),
+                IrEvent::Block(block(BlockKind::Rule)),
+                chunk(0, false, true, &["a"], &[&["2"]]),
+            ],
+            vec![chunk(0, true, false, &["a"], &[&["1"]])],
+            vec![
+                chunk(0, true, true, &["a"], &[&["1"]]),
+                chunk(0, false, true, &["a"], &[&["2"]]),
+            ],
+        ];
+        for events in invalid_sequences {
+            let mut output = Vec::new();
+            let result = render(Box::new(events.into_iter().map(ok_event)), &mut output);
+            assert!(matches!(result, Err(RenderError::Protocol(_))));
+        }
+    }
+
+    #[test]
+    fn stream_errors_keep_io_and_protocol_distinctions() {
+        let io_error = DecodeError::Io(IoError::config("read failed"));
+        let mut output = Vec::new();
+        let result = render(Box::new(vec![Err(io_error)].into_iter()), &mut output);
+        assert!(matches!(result, Err(RenderError::Io(_))));
+
+        let protocol_error = DecodeError::Protocol("broken".into());
+        let mut output = Vec::new();
+        let result = render(Box::new(vec![Err(protocol_error)].into_iter()), &mut output);
+        assert!(matches!(result, Err(RenderError::Protocol(_))));
+    }
+
+    #[test]
+    fn write_errors_become_render_io_errors() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = FailingWriter;
+        let events = vec![IrEvent::Block(block(BlockKind::Rule))];
+        let result = render(Box::new(events.into_iter().map(ok_event)), &mut writer);
+        assert!(matches!(result, Err(RenderError::Io(_))));
+    }
+
+    #[test]
+    fn empty_and_sparse_documents() {
+        let (output, stats) = render_events(Vec::new());
+        assert_eq!(output, "");
+        assert_eq!(stats, RenderStats::default());
+
+        let (output, _) = render_events(vec![IrEvent::Block(block(BlockKind::Rule))]);
+        assert_eq!(output, "---\n");
+
+        let (output, _) = render_events(vec![IrEvent::Block(block(BlockKind::Unknown {
+            raw: "???".into(),
+            hint: Some("hint must not leak".into()),
+        }))]);
+        assert_eq!(output, "???\n");
+    }
+
+    #[test]
+    fn stats_count_blocks_tables_rows_and_written_bytes() {
+        let events = vec![
+            IrEvent::Block(block(BlockKind::Rule)),
+            chunk(0, true, false, &["a"], &[&["1"], &["2"]]),
+            chunk(0, false, true, &["a"], &[&["3"]]),
+            IrEvent::Block(block(BlockKind::Table {
+                header: text_spans(&["h"]),
+                rows: rows(&[&["x"], &["y"]]),
+                align: vec![Align::None],
+            })),
+        ];
+        let (output, stats) = render_events(events);
+        assert_eq!(stats.blocks, 2);
+        assert_eq!(stats.tables, 2);
+        assert_eq!(stats.table_rows, 5);
+        assert_eq!(stats.bytes_written, output.len() as u64);
+    }
+
+    #[test]
+    fn renderer_is_lazy_and_does_not_flush_the_writer() {
+        struct RecordingWriter {
+            tx: mpsc::Sender<()>,
+            written: usize,
+            flushed: bool,
+        }
+        impl Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.tx
+                    .send(())
+                    .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
+                self.written += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed = true;
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let timed_out = std::sync::Arc::new(AtomicBool::new(false));
+        let timeout_flag = timed_out.clone();
+        let events = [
+            IrEvent::Block(para("first")),
+            IrEvent::Block(block(BlockKind::Rule)),
+        ];
+        let mut yielded = 0usize;
+        let stream: IrStream = Box::new(std::iter::from_fn(move || {
+            if yielded >= events.len() {
+                return None;
+            }
+            if yielded == 1 && rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                timeout_flag.store(true, Ordering::SeqCst);
+            }
+            yielded += 1;
+            Some(ok_event(events[yielded - 1].clone()))
+        }));
+
+        let mut writer = RecordingWriter {
+            tx,
+            written: 0,
+            flushed: false,
+        };
+        let stats = render(stream, &mut writer).expect("render succeeds");
+        assert!(
+            !timed_out.load(Ordering::SeqCst),
+            "second event was produced before the writer received the first one"
+        );
+        assert!(writer.written > 0);
+        assert_eq!(writer.written, stats.bytes_written as usize);
+        assert!(!writer.flushed, "renderer must not flush a borrowed writer");
+    }
+
+    fn extend_chars(text: &str, out: &mut Vec<char>) {
+        out.extend(text.chars().filter(|ch| !ch.is_whitespace()));
+    }
+
+    fn collect_span_chars(spans: &[Span], out: &mut Vec<char>) {
+        for span in spans {
+            match span {
+                Span::Text(text) | Span::Code(text) => extend_chars(text, out),
+                Span::Bold(inner) | Span::Italic(inner) => collect_span_chars(inner, out),
+                Span::Link { spans, .. } => collect_span_chars(spans, out),
+            }
+        }
+    }
+
+    fn collect_block_chars(blocks: &[Block], out: &mut Vec<char>) {
+        for current in blocks {
+            match &current.kind {
+                BlockKind::Heading { spans, .. } | BlockKind::Paragraph { spans } => {
+                    collect_span_chars(spans, out)
+                }
+                BlockKind::Table { header, rows, .. } => {
+                    collect_span_chars(header, out);
+                    for row in rows {
+                        for cell in row {
+                            collect_span_chars(std::slice::from_ref(cell), out);
+                        }
+                    }
+                }
+                BlockKind::List { items, .. } => {
+                    for item in items {
+                        collect_block_chars(&item.blocks, out);
+                    }
+                }
+                BlockKind::CodeBlock { text, .. } => extend_chars(text, out),
+                BlockKind::Quote { blocks } => collect_block_chars(blocks, out),
+                BlockKind::Rule | BlockKind::Image { .. } => {}
+                BlockKind::Unknown { raw, .. } => extend_chars(raw, out),
+            }
+        }
+    }
+
+    fn is_subsequence(needle: &[char], haystack: &[char]) -> bool {
+        let mut position = 0usize;
+        for expected in needle {
+            match haystack[position..].iter().position(|ch| ch == expected) {
+                Some(offset) => position += offset + 1,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    fn arb_text() -> impl Strategy<Value = String> {
+        proptest::string::string_regex("[^\\r\\n]{0,12}").expect("valid regex")
+    }
+
+    fn arb_code_text() -> impl Strategy<Value = String> {
+        proptest::string::string_regex("[^\\r]{0,16}").expect("valid regex")
+    }
+
+    fn arb_span() -> impl Strategy<Value = Span> {
+        let leaf = prop_oneof![
+            arb_text().prop_map(Span::Text),
+            arb_text().prop_map(Span::Code),
+        ];
+        leaf.prop_recursive(2, 2, 2, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 1..3).prop_map(Span::Bold),
+                proptest::collection::vec(inner.clone(), 1..3).prop_map(Span::Italic),
+                (arb_text(), proptest::collection::vec(inner, 1..2))
+                    .prop_map(|(href, spans)| { Span::Link { href, spans } }),
+            ]
+        })
+    }
+
+    fn arb_spans() -> impl Strategy<Value = Vec<Span>> {
+        proptest::collection::vec(arb_span(), 0..3)
+    }
+
+    fn arb_align() -> impl Strategy<Value = Align> {
+        prop_oneof![
+            Just(Align::None),
+            Just(Align::Left),
+            Just(Align::Center),
+            Just(Align::Right),
+        ]
+    }
+
+    fn arb_table() -> impl Strategy<Value = BlockKind> {
+        (
+            arb_spans(),
+            proptest::collection::vec(arb_spans(), 0..3),
+            proptest::collection::vec(arb_align(), 0..4),
+        )
+            .prop_map(|(header, rows, align)| BlockKind::Table {
+                header,
+                rows,
+                align,
+            })
+    }
+
+    fn arb_block_kind() -> impl Strategy<Value = BlockKind> {
+        let leaf = prop_oneof![
+            (0u8..9, arb_spans()).prop_map(|(level, spans)| BlockKind::Heading { level, spans }),
+            arb_spans().prop_map(|spans| BlockKind::Paragraph { spans }),
+            arb_table(),
+            proptest::collection::vec(
+                (arb_text(), proptest::option::of(any::<bool>()), 0u8..2),
+                0..3,
+            )
+            .prop_map(|items| BlockKind::List {
+                ordered: false,
+                start: 1,
+                items: items
+                    .into_iter()
+                    .map(|(text, task, depth)| ListItem {
+                        depth,
+                        task,
+                        blocks: vec![para(&text)],
+                    })
+                    .collect(),
+            }),
+            arb_code_text().prop_map(|text| BlockKind::CodeBlock { lang: None, text }),
+            Just(BlockKind::Rule),
+            (arb_text(), arb_text()).prop_map(|(src, alt)| BlockKind::Image { src, alt }),
+            arb_text().prop_map(|raw| BlockKind::Unknown { raw, hint: None }),
+        ];
+        leaf.prop_recursive(2, 2, 1, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..2).prop_map(|blocks| {
+                    BlockKind::Quote {
+                        blocks: blocks.into_iter().map(block).collect(),
+                    }
+                }),
+                (
+                    proptest::collection::vec(inner, 0..3),
+                    any::<bool>(),
+                    0u32..4
+                )
+                    .prop_map(|(blocks, ordered, start)| BlockKind::List {
+                        ordered,
+                        start,
+                        items: blocks
+                            .into_iter()
+                            .map(|kind| ListItem {
+                                depth: 0,
+                                task: None,
+                                blocks: vec![block(kind)],
+                            })
+                            .collect(),
+                    }),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn ir_to_markdown_preserves_non_whitespace_chars(
+            kinds in proptest::collection::vec(arb_block_kind(), 0..6)
+        ) {
+            let blocks: Vec<Block> = kinds.into_iter().map(block).collect();
+            let mut expected = Vec::new();
+            collect_block_chars(&blocks, &mut expected);
+
+            let events: Vec<IrEvent> = blocks.iter().cloned().map(IrEvent::Block).collect();
+            let mut output = Vec::new();
+            render(Box::new(events.into_iter().map(ok_event)), &mut output)
+                .expect("rendering arbitrary blocks must not fail");
+            let markdown = String::from_utf8(output).expect("markdown must be utf8");
+            let actual: Vec<char> = markdown.chars().filter(|ch| !ch.is_whitespace()).collect();
+            prop_assert!(is_subsequence(&expected, &actual));
+        }
+    }
+}
