@@ -98,6 +98,18 @@ fn channel_capacity(threads: usize) -> usize {
     2 * threads.max(1)
 }
 
+/// Logs the summary of a completed conversion to the configured subscriber.
+fn log_finished(stats: &RenderStats) {
+    tracing::info!(
+        target: "oryamd_core::pipeline",
+        blocks = stats.blocks,
+        tables = stats.tables,
+        table_rows = stats.table_rows,
+        bytes_written = stats.bytes_written,
+        "conversion finished"
+    );
+}
+
 /// Joins a worker thread, reporting a panic as an I/O configuration error.
 fn join_worker<T>(handle: JoinHandle<T>) -> Result<T, PipelineError> {
     handle
@@ -138,6 +150,14 @@ pub fn run_pipeline(
 ) -> Result<(RenderStats, PipelineStats), PipelineError> {
     options.validate()?;
 
+    tracing::info!(
+        target: "oryamd_core::pipeline",
+        path = ?path,
+        threads = options.threads,
+        format = ?options.format,
+        "conversion started"
+    );
+
     let threads = options.threads;
     let capacity = channel_capacity(threads);
     let PipelineHooks {
@@ -157,6 +177,13 @@ pub fn run_pipeline(
         Format::Html => FileFormat::Html,
     };
 
+    tracing::debug!(
+        target: "oryamd_core::pipeline",
+        format = ?format,
+        threads = threads,
+        "source format resolved"
+    );
+
     let stream = decode(source, format, decode_cfg)?;
     let stream = analyze(stream, detect_cfg);
 
@@ -175,7 +202,9 @@ pub fn run_pipeline(
             stats.events += 1;
             renderer.render_event(event)?;
         }
-        return Ok((renderer.finish()?, stats));
+        let render_stats = renderer.finish()?;
+        log_finished(&render_stats);
+        return Ok((render_stats, stats));
     }
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -247,5 +276,7 @@ pub fn run_pipeline(
     join_worker(reorder)?;
 
     stats.parallel_batches = parallel_batches.load(Ordering::Relaxed);
-    Ok((render_result?, stats))
+    let render_stats = render_result?;
+    log_finished(&render_stats);
+    Ok((render_stats, stats))
 }

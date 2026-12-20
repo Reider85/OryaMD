@@ -161,7 +161,7 @@ fn map_decode_error(error: DecodeError) -> RenderError {
     match error {
         DecodeError::Io(io) => RenderError::Io(io),
         DecodeError::Protocol(message) => RenderError::Protocol(message),
-        other => RenderError::Protocol(other.to_string()),
+        other => RenderError::Decode(other),
     }
 }
 
@@ -913,6 +913,21 @@ mod tests {
         let mut output = Vec::new();
         let result = render(Box::new(vec![Err(protocol_error)].into_iter()), &mut output);
         assert!(matches!(result, Err(RenderError::Protocol(_))));
+    }
+
+    #[test]
+    fn stream_decode_errors_preserve_their_source() {
+        use std::error::Error;
+
+        let format_error = DecodeError::Format(crate::FormatError::Invalid("bad".into()));
+        let mut output = Vec::new();
+        let result = render(Box::new(vec![Err(format_error)].into_iter()), &mut output);
+        let error = match result {
+            Err(RenderError::Decode(error)) => error,
+            other => panic!("expected a preserved decode error, got {other:?}"),
+        };
+        assert_eq!(error.code(), "decode_format");
+        assert!(error.source().is_some());
     }
 
     #[test]

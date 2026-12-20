@@ -94,6 +94,10 @@ pub fn sniff_delimiter(head: &[u8]) -> Option<u8> {
 pub fn classify_head(head: &[u8], ext: Option<&str>) -> Result<FileFormat, DecodeError> {
     let has_bom = bom_encoding(head).is_some();
     if !has_bom && is_binary(head) {
+        tracing::debug!(
+            target: "oryamd_decoders::detect",
+            "binary head rejected without a text BOM"
+        );
         return Err(unsupported("binary input without a text BOM"));
     }
     let decoded = if has_bom {
@@ -102,19 +106,36 @@ pub fn classify_head(head: &[u8], ext: Option<&str>) -> Result<FileFormat, Decod
         None
     };
     let text_bytes = decoded.as_deref().map_or(head, |text| text.as_bytes());
-    let text = std::str::from_utf8(text_bytes).unwrap_or("");
-    if is_html_signature(text) {
-        return Ok(FileFormat::Html);
-    }
-    if sniff_delimiter(text_bytes).is_some() {
-        return Ok(FileFormat::Csv);
-    }
-    match ext {
-        Some("csv") => Ok(FileFormat::Csv),
-        Some("html" | "htm") => Ok(FileFormat::Html),
-        Some("txt") | None => Ok(FileFormat::Txt),
-        Some(other) => Err(unsupported(format!("unknown extension: {other}"))),
-    }
+    let text = match std::str::from_utf8(text_bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            tracing::warn!(
+                target: "oryamd_decoders::detect",
+                "head sample is not valid UTF-8; content signatures were skipped"
+            );
+            ""
+        }
+    };
+    let format = if is_html_signature(text) {
+        FileFormat::Html
+    } else if sniff_delimiter(text_bytes).is_some() {
+        FileFormat::Csv
+    } else {
+        match ext {
+            Some("csv") => FileFormat::Csv,
+            Some("html" | "htm") => FileFormat::Html,
+            Some("txt") | None => FileFormat::Txt,
+            Some(other) => return Err(unsupported(format!("unknown extension: {other}"))),
+        }
+    };
+    tracing::debug!(
+        target: "oryamd_decoders::detect",
+        extension = ext.unwrap_or("<none>"),
+        head = oryamd_core::bounded_fragment(text, 200),
+        format = format_id(format),
+        "format detected"
+    );
+    Ok(format)
 }
 
 /// Stable decoder id associated with a detected format.

@@ -7,6 +7,7 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
 use oryamd_core::{
     run_pipeline, ByteSource, ConfigError, ConvertOptions, DecodeCfg, DecodeError, DetectCfg,
@@ -14,6 +15,7 @@ use oryamd_core::{
     Unsupported, BUFFER_DEFAULT_BYTES,
 };
 use oryamd_decoders::{format_id, DecoderRegistry};
+use tracing_subscriber::EnvFilter;
 
 #[derive(Clone, Debug, ValueEnum)]
 enum CliFormat {
@@ -76,8 +78,36 @@ enum Command {
     Formats,
 }
 
+/// Installs the only tracing subscriber in the process, writing to stderr.
+///
+/// The level comes from `ORYAMD_LOG` and defaults to `info`. A second
+/// initialization attempt is ignored instead of panicking.
+fn init_logging() {
+    let filter = EnvFilter::try_from_env("ORYAMD_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .try_init();
+}
+
 fn main() {
-    let args = Args::parse();
+    init_logging();
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                print!("{error}");
+                let _ = std::io::stdout().flush();
+            } else {
+                eprint!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    };
     match run_command(args) {
         Ok(()) => {}
         Err(error) => {
@@ -175,17 +205,80 @@ fn run_command(args: Args) -> Result<(), PipelineError> {
     Ok(())
 }
 
+/// Maps an error to a CLI exit code: 0 success, 1 format/config/unsupported,
+/// 2 I/O. Code 3 is reserved for partial success of multi-input batches.
 fn exit_code(error: &PipelineError) -> i32 {
     match error {
         PipelineError::Config(_) => 1,
         PipelineError::Io(_) => 2,
-        PipelineError::Decode(error) => match error {
-            DecodeError::Io(_) => 2,
-            _ => 1,
-        },
+        PipelineError::Decode(error) => decode_exit_code(error),
         PipelineError::Render(error) => match error {
             RenderError::Io(_) => 2,
-            _ => 1,
+            RenderError::Decode(error) => decode_exit_code(error),
+            RenderError::Protocol(_) => 1,
         },
+    }
+}
+
+fn decode_exit_code(error: &DecodeError) -> i32 {
+    match error {
+        DecodeError::Io(_) => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oryamd_core::FormatError;
+
+    use super::*;
+
+    #[test]
+    fn exit_codes_follow_the_error_category() {
+        assert_eq!(
+            exit_code(&PipelineError::Config(ConfigError::Other("x".into()))),
+            1
+        );
+        assert_eq!(exit_code(&PipelineError::Io(IoError::config("x"))), 2);
+        assert_eq!(
+            exit_code(&PipelineError::Decode(DecodeError::Io(IoError::config(
+                "x"
+            )))),
+            2
+        );
+        assert_eq!(
+            exit_code(&PipelineError::Decode(DecodeError::Unsupported(
+                Unsupported::Format("x".into())
+            ))),
+            1
+        );
+        assert_eq!(
+            exit_code(&PipelineError::Decode(DecodeError::Format(
+                FormatError::Invalid("x".into())
+            ))),
+            1
+        );
+        assert_eq!(
+            exit_code(&PipelineError::Render(RenderError::Io(IoError::config(
+                "x"
+            )))),
+            2
+        );
+        assert_eq!(
+            exit_code(&PipelineError::Render(RenderError::Protocol("x".into()))),
+            1
+        );
+        assert_eq!(
+            exit_code(&PipelineError::Render(RenderError::Decode(
+                DecodeError::Io(IoError::config("x"))
+            ))),
+            2
+        );
+        assert_eq!(
+            exit_code(&PipelineError::Render(RenderError::Decode(
+                DecodeError::Protocol("x".into())
+            ))),
+            1
+        );
     }
 }

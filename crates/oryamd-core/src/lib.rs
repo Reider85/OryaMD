@@ -13,6 +13,7 @@ pub mod error;
 pub mod ir;
 pub mod options;
 pub mod pipeline;
+pub mod recovery;
 pub mod render;
 pub mod source;
 
@@ -29,6 +30,7 @@ pub use options::{
     OutputTarget,
 };
 pub use pipeline::{run_pipeline, PipelineHooks, PipelineStats};
+pub use recovery::{bounded_fragment, recover_corrupt_block};
 pub use render::{render, RenderStats, Renderer};
 pub use source::{ByteSource, PeekRead};
 

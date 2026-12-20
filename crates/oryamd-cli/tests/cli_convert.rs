@@ -1,6 +1,7 @@
 //! CLI plumbing tests for the conversion commands.
 
 use assert_cmd::Command;
+use predicates::prelude::*;
 use predicates::str::contains;
 
 fn binary() -> Command {
@@ -59,8 +60,8 @@ fn missing_input_is_an_io_error() {
 #[test]
 fn stub_decoder_reports_to_stderr_for_both_thread_counts() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("input.txt");
-    std::fs::write(&path, "hello world\n").expect("write input");
+    let path = dir.path().join("input.csv");
+    std::fs::write(&path, "a,b\nc,d\n").expect("write input");
     let path = path.to_str().expect("utf-8 path");
 
     for threads in ["1", "4"] {
@@ -71,4 +72,72 @@ fn stub_decoder_reports_to_stderr_for_both_thread_counts() {
             .stdout("")
             .stderr(contains("E2"));
     }
+}
+
+#[test]
+fn usage_errors_exit_with_code_one() {
+    binary()
+        .arg("convert")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("required"));
+}
+
+#[test]
+fn warnings_go_to_stderr_and_stdout_stays_clean_markdown() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("input.txt");
+    std::fs::write(&path, b"hello \x01world here\n").expect("write input");
+    let path = path.to_str().expect("utf-8 path");
+
+    binary()
+        .args(["convert", path])
+        .assert()
+        .success()
+        .stdout(contains("hello"))
+        .stdout(contains("world"))
+        .stdout(contains("recovery").not())
+        .stderr(contains("recovered corrupt input"));
+}
+
+#[test]
+fn oryamd_log_off_suppresses_events_but_not_markdown() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("input.txt");
+    std::fs::write(&path, b"hello \x01world here\n").expect("write input");
+    let path = path.to_str().expect("utf-8 path");
+
+    binary()
+        .args(["convert", path])
+        .env("ORYAMD_LOG", "off")
+        .assert()
+        .success()
+        .stdout(contains("hello"))
+        .stderr(contains("recovered").not());
+}
+
+#[test]
+fn info_and_debug_events_are_written_to_stderr() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("input.txt");
+    std::fs::write(&path, b"hello world\n").expect("write input");
+    let path = path.to_str().expect("utf-8 path");
+
+    binary()
+        .args(["convert", path])
+        .assert()
+        .success()
+        .stdout(contains("hello world"))
+        .stdout(contains("conversion started").not())
+        .stderr(contains("conversion started"))
+        .stderr(contains("conversion finished"));
+
+    binary()
+        .args(["convert", path])
+        .env("ORYAMD_LOG", "debug")
+        .assert()
+        .success()
+        .stdout(contains("hello world"))
+        .stderr(contains("format detected"));
 }

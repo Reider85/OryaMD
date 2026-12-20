@@ -30,7 +30,7 @@ chardetng = "0.1"
 csv = "1"
 html5ever = "0.31"
 clap = { version = "4", features = ["derive"] }
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 crossbeam-channel = "0.5"
 rayon = "1"
 
