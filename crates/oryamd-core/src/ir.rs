@@ -1,4 +1,19 @@
 //! Intermediate representation types and streaming contracts.
+//!
+//! A decoder produces a lazily consumed [`IrStream`] of [`IrEvent`]s: every
+//! [`IrEvent::Block`] carries one [`Block`], while large tables are emitted as
+//! a contiguous sequence of [`TableChunk`]s instead of a single in-memory
+//! [`BlockKind::Table`].
+//!
+//! [`TableChunkValidator`] enforces the chunk gluing protocol: chunks of one
+//! table share a `table_id` and are not interrupted by other events, `is_first`
+//! is set only on the first chunk and `is_last` only on the last one, `header`
+//! and `align` repeat in every chunk and must be identical, and table ids are
+//! assigned deterministically as `0, 1, 2, ...` in order of appearance.
+//!
+//! [`Block`], [`Span`], [`ListItem`], [`BlockKind`], [`TableChunk`] and
+//! [`IrEvent`] are `Clone + Debug + PartialEq`; [`IrEvent`] and [`IrStream`]
+//! are `Send`, so events can be handed between pipeline stages.
 
 use std::collections::BTreeMap;
 
@@ -755,5 +770,72 @@ mod tests {
         assert!(
             !IrEvent::TableChunk(chunk(0, false, false, &["a"], &[&["3"]], 1)).is_table_boundary()
         );
+    }
+
+    #[test]
+    fn public_stream_types_satisfy_contract_bounds() {
+        fn assert_clone_debug_partial_eq<T: Clone + std::fmt::Debug + PartialEq>() {}
+        fn assert_send<T: Send>() {}
+
+        assert_clone_debug_partial_eq::<Block>();
+        assert_clone_debug_partial_eq::<Span>();
+        assert_clone_debug_partial_eq::<ListItem>();
+        assert_clone_debug_partial_eq::<BlockKind>();
+        assert_clone_debug_partial_eq::<TableChunk>();
+        assert_clone_debug_partial_eq::<IrEvent>();
+        assert_send::<IrEvent>();
+        assert_send::<IrStream>();
+    }
+
+    #[test]
+    fn validate_accepts_every_first_last_combination_with_rows() {
+        for (first, last) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(chunk(0, first, last, &["a", "b"], &[&["1", "2"]], 2)
+                .validate()
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn validator_assigns_table_ids_deterministically_and_resets_after_last() {
+        let mut validator = TableChunkValidator::new();
+        for table_id in 0..3 {
+            assert!(validator
+                .validate(&IrEvent::TableChunk(chunk(
+                    table_id,
+                    true,
+                    true,
+                    &["a"],
+                    &[&["1"]],
+                    1
+                )))
+                .is_ok());
+            assert!(validator
+                .validate(&IrEvent::Block(Block::new(
+                    BlockKind::Rule,
+                    SourceKind::Native
+                )))
+                .is_ok());
+        }
+        assert!(validator.finish().is_ok());
+    }
+
+    #[test]
+    fn validator_rejects_a_nonzero_first_table_id() {
+        let mut validator = TableChunkValidator::new();
+        assert_protocol_error(validator.validate(&IrEvent::TableChunk(chunk(
+            1,
+            true,
+            true,
+            &["a"],
+            &[&["1"]],
+            1,
+        ))));
+    }
+
+    #[test]
+    fn validator_finish_is_ok_for_an_empty_or_default_stream() {
+        assert!(TableChunkValidator::new().finish().is_ok());
+        assert!(TableChunkValidator::default().finish().is_ok());
     }
 }

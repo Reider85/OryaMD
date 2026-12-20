@@ -3,6 +3,9 @@
 //! The crate owns the intermediate representation, conversion options, the
 //! byte source abstraction and the error model shared by all other crates.
 
+// `deny` instead of `forbid` leaves room for the single isolated
+// `#[allow(unsafe_code)]` mmap helper introduced in E1-4; `forbid` cannot be
+// overridden at a smaller scope.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
