@@ -330,6 +330,172 @@ fn detected_tables_keep_the_global_chunk_protocol() {
     assert_eq!(detected, vec![1]);
 }
 
+#[test]
+fn heading_rules_through_analyze() {
+    for (text, level) in [
+        ("Introduction", 1),
+        ("1. Section", 1),
+        ("1.1. Sub", 2),
+        ("1.2.3. Deep", 3),
+        ("Глава 3", 1),
+    ] {
+        let output = collected(stream(vec![raw(text)]), DetectMode::Auto);
+        assert_eq!(output.len(), 1, "{text}");
+        match &output[0] {
+            IrEvent::Block(Block {
+                kind:
+                    BlockKind::Heading {
+                        level: actual,
+                        spans,
+                    },
+                source: SourceKind::Detected,
+                annotations,
+            }) => {
+                assert_eq!(*actual, level, "{text}");
+                assert_eq!(spans_chars(spans), text);
+                let confidence = match annotations.get(oryamd_core::ANNOTATION_CONFIDENCE) {
+                    Some(AnnotationValue::Float(value)) => *value,
+                    _ => 0.0,
+                };
+                assert!(confidence >= 0.8, "{text}: {confidence}");
+                assert!(matches!(
+                    annotations.get(oryamd_core::ANNOTATION_RULE),
+                    Some(AnnotationValue::Str(_))
+                ));
+            }
+            other => panic!("expected heading for {text}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn underline_headings_keep_level_and_source_syntax() {
+    for (text, syntax, level) in [("Title\n===", "===", 1), ("Title\n---", "---", 2)] {
+        let output = collected(stream(vec![raw(text)]), DetectMode::Auto);
+        assert_eq!(output.len(), 1, "{text}");
+        match &output[0] {
+            IrEvent::Block(Block {
+                kind:
+                    BlockKind::Heading {
+                        level: actual,
+                        spans,
+                    },
+                ..
+            }) => {
+                assert_eq!(*actual, level);
+                assert_eq!(spans_chars(spans), "Title");
+            }
+            other => panic!("expected heading for {text}, got {other:?}"),
+        }
+        assert_eq!(
+            event_chars(&output[0]),
+            format!("Title{syntax}"),
+            "underline markup must be preserved, not emitted as text"
+        );
+        let annotations = match &output[0] {
+            IrEvent::Block(block) => &block.annotations,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            annotations.get(ANNOTATION_SOURCE_SYNTAX),
+            Some(&AnnotationValue::Str(syntax.to_owned()))
+        );
+    }
+}
+
+#[test]
+fn underline_heading_at_paragraph_start_keeps_the_remainder() {
+    let text = "Title\n===\nbody line\nanother body line";
+    let output = collected(stream(vec![raw(text)]), DetectMode::Auto);
+    assert_eq!(output.len(), 2);
+    match &output[0] {
+        IrEvent::Block(Block {
+            kind: BlockKind::Heading { spans, .. },
+            ..
+        }) => assert_eq!(spans_chars(spans), "Title"),
+        other => panic!("expected heading, got {other:?}"),
+    }
+    match &output[1] {
+        IrEvent::Block(Block {
+            kind: BlockKind::Paragraph { spans },
+            ..
+        }) => assert_eq!(spans_chars(spans), "body line\nanother body line"),
+        other => panic!("expected remainder paragraph, got {other:?}"),
+    }
+    let haystack: String = output.iter().map(event_chars).collect();
+    let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(
+        is_subsequence(&needle, &haystack),
+        "needle={needle} haystack={haystack}"
+    );
+}
+
+#[test]
+fn short_line_separated_by_blank_line_is_a_heading() {
+    let output = collected(
+        stream(vec![raw("Introduction"), raw("Some content.")]),
+        DetectMode::Auto,
+    );
+    assert!(matches!(
+        &output[0],
+        IrEvent::Block(Block {
+            kind: BlockKind::Heading { level: 1, .. },
+            ..
+        })
+    ));
+    assert_eq!(output[1], raw("Some content."));
+}
+
+#[test]
+fn non_heading_candidates_stay_paragraphs_through_analyze() {
+    for text in [
+        "This is content\ncontinued here",
+        "This is content.",
+        "=== Section 2 ===",
+    ] {
+        let event = raw(text);
+        let output = collected(stream(vec![event.clone()]), DetectMode::Auto);
+        assert_eq!(output, vec![event], "{text}");
+    }
+
+    let long = "x".repeat(121);
+    let event = raw(&long);
+    let output = collected(stream(vec![event.clone()]), DetectMode::Auto);
+    assert_eq!(output, vec![event]);
+}
+
+#[test]
+fn list_and_table_lines_are_not_headings() {
+    for text in ["• item", "1. First\n2. Second", "a|b|c\n1|2|3\n4|5|6"] {
+        let output = collected(stream(vec![raw(text)]), DetectMode::Auto);
+        assert!(
+            !matches!(
+                &output[0],
+                IrEvent::Block(Block {
+                    kind: BlockKind::Heading { .. },
+                    ..
+                })
+            ),
+            "{text} must not become a heading"
+        );
+    }
+}
+
+#[test]
+fn heading_detection_respects_off_mode_and_is_idempotent() {
+    let input = vec![
+        raw("Title\n===\nbody"),
+        raw("Introduction"),
+        raw("1. Section"),
+    ];
+    let off = collected(stream(input.clone()), DetectMode::Off);
+    assert_eq!(off, input);
+
+    let first = collected(stream(input), DetectMode::Auto);
+    let second = collected(stream(first.clone()), DetectMode::Auto);
+    assert_eq!(format!("{first:?}"), format!("{second:?}"));
+}
+
 proptest! {
     #[test]
     fn preserves_non_whitespace_characters(chars in prop::collection::vec(

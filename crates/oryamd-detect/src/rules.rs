@@ -6,6 +6,8 @@ pub(crate) const WINDOW_MAX_LINES: usize = 8;
 pub(crate) const WINDOW_MAX_BYTES: usize = 1024 * 1024;
 
 pub(crate) const HEADING_MAX_CHARS: usize = 120;
+/// Minimum confidence for a heading rule to be accepted.
+pub(crate) const HEADING_MIN_CONFIDENCE: f64 = 0.80;
 pub(crate) const HEADING_CONFIDENCE: f64 = 0.85;
 pub(crate) const HEADING_UNDERLINE_CONFIDENCE: f64 = 0.98;
 pub(crate) const HEADING_NUMBERING_CONFIDENCE: f64 = 0.90;

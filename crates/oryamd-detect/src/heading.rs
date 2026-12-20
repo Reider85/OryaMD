@@ -1,4 +1,15 @@
 //! Internal heading detector (tier 0/1, MVP scope).
+//!
+//! A candidate is a trimmed line shorter than 120 Unicode characters that does
+//! not end with a dot unless it matches a numbering pattern, and that is not a
+//! list marker or a table row. Rules are tried in a fixed order with an early
+//! exit: an underline of at least three `=` (level 1) or `-` (level 2) scores
+//! 0.98, numbering (`Глава N`, `N.`, `N.M.`, `N.M.K.`) scores 0.90, and a single
+//! short line forming a whole paragraph scores 0.85. A rule is accepted only
+//! when its confidence is at least 0.80; candidates rejected by the guards
+//! (too long, dotted, list or table lines) therefore score below the threshold.
+//! Underline markup is not emitted as text but preserved in `source_syntax`.
+//! No `DocProfile` is used: all evidence is local to the current line window.
 
 use oryamd_core::{
     AnnotationValue, Annotations, Block, BlockKind, IrEvent, SourceKind, Span,
@@ -8,8 +19,8 @@ use oryamd_core::{
 use crate::list::{is_decimal_numbered_line, is_marker_line};
 use crate::rules::{
     detection, with_detection, Detection, HEADING_CONFIDENCE, HEADING_MAX_CHARS,
-    HEADING_NUMBERING_CONFIDENCE, HEADING_UNDERLINE_CONFIDENCE, RULE_HEADING_NUMBERING,
-    RULE_HEADING_SHORT_LINE, RULE_HEADING_UNDERLINE,
+    HEADING_MIN_CONFIDENCE, HEADING_NUMBERING_CONFIDENCE, HEADING_UNDERLINE_CONFIDENCE,
+    RULE_HEADING_NUMBERING, RULE_HEADING_SHORT_LINE, RULE_HEADING_UNDERLINE,
 };
 use crate::table::is_table_candidate;
 
@@ -20,35 +31,35 @@ pub(crate) fn detect(lines: &[String]) -> Option<Detection> {
     }
     if let Some(second) = lines.get(1) {
         if let Some(level) = underline_level(second) {
-            return Some(build(
+            return build(
                 first,
                 level,
                 Some(second.clone()),
                 HEADING_UNDERLINE_CONFIDENCE,
                 RULE_HEADING_UNDERLINE,
                 2,
-            ));
+            );
         }
     }
     if let Some(level) = numbering_level(first) {
-        return Some(build(
+        return build(
             first,
             level,
             None,
             HEADING_NUMBERING_CONFIDENCE,
             RULE_HEADING_NUMBERING,
             1,
-        ));
+        );
     }
     if lines.len() == 1 {
-        return Some(build(
+        return build(
             first,
             1,
             None,
             HEADING_CONFIDENCE,
             RULE_HEADING_SHORT_LINE,
             1,
-        ));
+        );
     }
     None
 }
@@ -60,7 +71,10 @@ fn build(
     confidence: f64,
     rule: &str,
     consumed: usize,
-) -> Detection {
+) -> Option<Detection> {
+    if confidence < HEADING_MIN_CONFIDENCE {
+        return None;
+    }
     let mut annotations = Annotations::new();
     with_detection(&mut annotations, confidence, rule);
     if let Some(syntax) = syntax {
@@ -77,7 +91,7 @@ fn build(
         SourceKind::Detected,
         annotations,
     );
-    detection(vec![IrEvent::Block(block)], consumed)
+    Some(detection(vec![IrEvent::Block(block)], consumed))
 }
 
 fn is_candidate(line: &str) -> bool {
@@ -176,6 +190,16 @@ mod tests {
         }
     }
 
+    fn rule(event: &IrEvent) -> &str {
+        match event {
+            IrEvent::Block(block) => match block.annotations.get(oryamd_core::ANNOTATION_RULE) {
+                Some(AnnotationValue::Str(value)) => value,
+                _ => "",
+            },
+            _ => "",
+        }
+    }
+
     fn spans_text(spans: &[Span]) -> String {
         spans
             .iter()
@@ -230,5 +254,49 @@ mod tests {
         assert!(detect(&[line("- item")]).is_none());
         assert!(detect(&[line("=== Section 2 ===")]).is_none());
         assert!(detect(&[line("Some text"), line("more text")]).is_none());
+    }
+
+    #[test]
+    fn confidence_threshold_is_explicit_and_rejected_lines_are_below_it() {
+        const _: () = assert!(HEADING_UNDERLINE_CONFIDENCE > HEADING_MIN_CONFIDENCE);
+        const _: () = assert!(HEADING_NUMBERING_CONFIDENCE > HEADING_MIN_CONFIDENCE);
+        const _: () = assert!(HEADING_CONFIDENCE > HEADING_MIN_CONFIDENCE);
+        assert_eq!(HEADING_MIN_CONFIDENCE, 0.80);
+
+        for candidate in [
+            "This is content.".to_owned(),
+            "x".repeat(121),
+            "| a | b |".to_owned(),
+            "- item".to_owned(),
+            "=== Section 2 ===".to_owned(),
+        ] {
+            assert!(
+                detect(std::slice::from_ref(&candidate)).is_none(),
+                "{candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn rules_and_syntax_are_recorded_with_early_exit() {
+        let underlined = detect(&[line("Title"), line("---")]).expect("heading");
+        let (level, text, syntax, confidence) = heading(&underlined.events[0]);
+        assert_eq!((level, text.as_str(), syntax.as_str()), (2, "Title", "---"));
+        assert!(confidence > 0.8);
+        assert_eq!(rule(&underlined.events[0]), RULE_HEADING_UNDERLINE);
+
+        let numbered = detect(&[line("1.2. Sub")]).expect("heading");
+        let (_, text, _, confidence) = heading(&numbered.events[0]);
+        assert_eq!(text, "1.2. Sub");
+        assert!(confidence > 0.8);
+        assert_eq!(rule(&numbered.events[0]), RULE_HEADING_NUMBERING);
+
+        let short = detect(&[line("Introduction")]).expect("heading");
+        assert!(heading(&short.events[0]).3 > 0.8);
+        assert_eq!(rule(&short.events[0]), RULE_HEADING_SHORT_LINE);
+
+        let early = detect(&[line("1. Title"), line("===")]).expect("heading");
+        assert_eq!(heading(&early.events[0]).0, 1);
+        assert_eq!(rule(&early.events[0]), RULE_HEADING_UNDERLINE);
     }
 }
