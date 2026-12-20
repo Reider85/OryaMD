@@ -144,7 +144,10 @@ fn run_command(args: Args) -> Result<(), PipelineError> {
     options.validate()?;
 
     let source = ByteSource::from_path(&input, BUFFER_DEFAULT_BYTES)?;
-    let decode_cfg = DecodeCfg::default();
+    let decode_cfg = DecodeCfg {
+        html_selector: options.html_selector.clone(),
+        ..DecodeCfg::default()
+    };
     let detect_cfg = DetectCfg {
         mode: options.detect,
     };

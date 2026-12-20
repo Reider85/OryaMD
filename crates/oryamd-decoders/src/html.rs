@@ -1,10 +1,38 @@
-//! HTML decoder identity and sniffing for the MVP reader task.
+//! Streaming HTML decoder for the MVP (E2-3).
+//!
+//! The document is tokenized incrementally with `html5ever::tokenizer`; no
+//! full DOM is built. Tokens are folded into IR blocks and bounded
+//! [`TableChunk`] events as soon as their element closes.
 
-use oryamd_core::{ByteSource, DecodeCfg, DecodeError, FileFormat, IrStream, Unsupported};
+use std::collections::VecDeque;
+use std::io::{self, Read};
+
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::states::RawKind;
+use html5ever::tokenizer::{
+    BufferQueue, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+};
+use oryamd_core::{
+    Align, AnnotationValue, Annotations, Block, BlockKind, ByteSource, ConfigError, DecodeCfg,
+    DecodeError, FileFormat, FormatError, IoError, IrEvent, IrStream, ListItem, SourceKind, Span,
+    TableChunk, ANNOTATION_MERGED_CELLS, ANNOTATION_ORIGINAL_MARKER, MAX_COLUMNS,
+    PARAGRAPH_MAX_BYTES,
+};
 
 use crate::detect::{classify_head, format_id};
+use crate::encoding::{decode_to_utf8_with_warnings, resolve_encoding, ENCODING_SAMPLE_MAX_BYTES};
 
-/// Decoder for HTML input.
+const MAX_STACK_DEPTH: usize = 256;
+const MAX_MERGED_CELLS: usize = 1024;
+const HTML_READ_CHUNK_BYTES: usize = 32 * 1024;
+const HTML_EVENT_QUEUE: usize = 64;
+
+/// Streaming decoder for HTML input.
+///
+/// Recognizes native headings, paragraphs, inline markup, lists, code blocks,
+/// images and tables; tables are emitted as bounded chunks with a single
+/// monotonically increasing `table_id`. An optional simple CSS selector
+/// restricts the output to matching subtrees.
 pub struct HtmlDecoder;
 
 impl HtmlDecoder {
@@ -29,9 +57,2058 @@ impl crate::Decoder for HtmlDecoder {
         classify_head(head, ext).is_ok_and(|format| format == FileFormat::Html)
     }
 
-    fn decode(&self, _src: ByteSource, _cfg: &DecodeCfg) -> Result<IrStream, DecodeError> {
-        Err(DecodeError::Unsupported(Unsupported::Format(
-            "html decoding is implemented in E2".into(),
-        )))
+    fn decode(&self, mut src: ByteSource, cfg: &DecodeCfg) -> Result<IrStream, DecodeError> {
+        let selector = Selector::parse(cfg.html_selector.as_deref())?;
+        let sample = src.read_head(ENCODING_SAMPLE_MAX_BYTES)?;
+        let encoding = resolve_encoding(&cfg.encoding, &sample)?;
+        let reader = decode_to_utf8_with_warnings(src, encoding);
+        let (row_limit, byte_limit) = (cfg.table_chunk_rows, cfg.table_chunk_bytes);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(HTML_EVENT_QUEUE);
+        std::thread::Builder::new()
+            .name("oryamd-html-tokenizer".to_owned())
+            .spawn(move || {
+                let state = ParserState::new(selector, row_limit, byte_limit);
+                let sink = HtmlSink {
+                    state: std::cell::RefCell::new(state),
+                };
+                let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+                let mut iter = HtmlIter {
+                    reader: Box::new(reader),
+                    tokenizer,
+                    queue: BufferQueue::default(),
+                    buf: vec![0u8; HTML_READ_CHUNK_BYTES],
+                    carry: Vec::new(),
+                    eof: false,
+                    finished: false,
+                    fatal: None,
+                };
+                for event in iter.by_ref() {
+                    if sender.send(event).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| DecodeError::Io(IoError::from(error)))?;
+        Ok(Box::new(receiver.into_iter()))
+    }
+}
+
+fn config_error(message: impl Into<String>) -> DecodeError {
+    DecodeError::Config(ConfigError::Other(message.into()))
+}
+
+/// A small subset of CSS selectors: `tag`, `.class`, `#id`, `tag.class`,
+/// `tag#id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Selector {
+    tag: Option<String>,
+    class: Option<String>,
+    id: Option<String>,
+}
+
+impl Selector {
+    fn parse(input: Option<&str>) -> Result<Option<Self>, DecodeError> {
+        let Some(raw) = input else {
+            return Ok(None);
+        };
+        let mut rest = raw.trim();
+        if rest.is_empty() {
+            return Err(config_error("HTML selector is empty"));
+        }
+
+        let mut tag = None;
+        let mut class = None;
+        let mut id = None;
+        if !rest.starts_with('.') && !rest.starts_with('#') {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .unwrap_or(rest.len());
+            if end == 0 || !rest.as_bytes()[0].is_ascii_alphabetic() {
+                return Err(config_error(format!("unsupported HTML selector: {raw}")));
+            }
+            tag = Some(rest[..end].to_ascii_lowercase());
+            rest = &rest[end..];
+        }
+
+        while !rest.is_empty() {
+            let (slot, prefix) = match rest.as_bytes()[0] {
+                b'.' => (&mut class, '.'),
+                b'#' => (&mut id, '#'),
+                _ => return Err(config_error(format!("unsupported HTML selector: {raw}"))),
+            };
+            if slot.is_some() {
+                return Err(config_error(format!("unsupported HTML selector: {raw}")));
+            }
+            rest = &rest[prefix.len_utf8()..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(rest.len());
+            if end == 0 {
+                return Err(config_error(format!("unsupported HTML selector: {raw}")));
+            }
+            *slot = Some(rest[..end].to_owned());
+            rest = &rest[end..];
+        }
+
+        Ok(Some(Self { tag, class, id }))
+    }
+
+    fn matches(&self, name: &str, attrs: &[(String, String)]) -> bool {
+        if self.tag.as_deref().is_some_and(|tag| tag != name) {
+            return false;
+        }
+        if let Some(class) = &self.class {
+            let found = attr(attrs, "class")
+                .is_some_and(|value| value.split_ascii_whitespace().any(|part| part == class));
+            if !found {
+                return false;
+            }
+        }
+        if let Some(id) = &self.id {
+            if attr(attrs, "id") != Some(id.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InlineKind {
+    Bold,
+    Italic,
+    Code,
+    Link,
+}
+
+struct RowCell {
+    spans: Vec<Span>,
+    align: Align,
+    colspan: usize,
+    rowspan: usize,
+}
+
+enum FrameKind {
+    Block {
+        spans: Vec<Span>,
+        native: bool,
+        level: Option<u8>,
+        deferred: Vec<Block>,
+    },
+    Code {
+        lang: Option<String>,
+        text: String,
+    },
+    Inline {
+        kind: InlineKind,
+        spans: Vec<Span>,
+        href: String,
+    },
+    Quote {
+        blocks: Vec<Block>,
+        pending: Vec<Span>,
+    },
+    List {
+        ordered: bool,
+        start: u32,
+        items: Vec<ListItem>,
+        markers: Vec<String>,
+    },
+    ListItem {
+        depth: u8,
+        task: Option<bool>,
+        blocks: Vec<Block>,
+        pending: Vec<Span>,
+        marker: Option<String>,
+        deferred: Vec<Block>,
+    },
+    Cell {
+        spans: Vec<Span>,
+        align: Align,
+        colspan: usize,
+        rowspan: usize,
+    },
+    Row {
+        cells: Vec<RowCell>,
+        in_thead: bool,
+    },
+    Table,
+    Skip,
+    Opaque,
+}
+
+impl FrameKind {
+    fn has_spans(&self) -> bool {
+        matches!(
+            self,
+            Self::Block { .. }
+                | Self::Inline { .. }
+                | Self::Quote { .. }
+                | Self::ListItem { .. }
+                | Self::Cell { .. }
+        )
+    }
+
+    fn spans_mut(&mut self) -> Option<&mut Vec<Span>> {
+        match self {
+            Self::Block { spans, .. }
+            | Self::Inline { spans, .. }
+            | Self::Quote { pending: spans, .. }
+            | Self::ListItem { pending: spans, .. }
+            | Self::Cell { spans, .. } => Some(spans),
+            _ => None,
+        }
+    }
+}
+
+struct Frame {
+    name: String,
+    kind: FrameKind,
+}
+
+struct TableState {
+    id: u64,
+    header: Vec<Span>,
+    align: Vec<Align>,
+    rows: Vec<Vec<Span>>,
+    pending: Option<Vec<Span>>,
+    merged: Vec<AnnotationValue>,
+    next_row: i64,
+    bytes: usize,
+    emitted_any: bool,
+    row_limit: usize,
+    byte_limit: usize,
+    in_thead: bool,
+}
+
+impl TableState {
+    fn new(id: u64, row_limit: usize, byte_limit: usize) -> Self {
+        Self {
+            id,
+            header: Vec::new(),
+            align: Vec::new(),
+            rows: Vec::new(),
+            pending: None,
+            merged: Vec::new(),
+            next_row: 1,
+            bytes: 0,
+            emitted_any: false,
+            row_limit: row_limit.max(1),
+            byte_limit: byte_limit.max(1),
+            in_thead: false,
+        }
+    }
+
+    fn record_merged(&mut self, row: i64, col: usize, rowspan: usize, colspan: usize) {
+        if self.merged.len() >= MAX_MERGED_CELLS {
+            return;
+        }
+        self.merged.push(AnnotationValue::List(vec![
+            AnnotationValue::Int(row),
+            AnnotationValue::Int(col as i64),
+            AnnotationValue::Int(rowspan as i64),
+            AnnotationValue::Int(colspan as i64),
+        ]));
+    }
+
+    fn add_row(&mut self, row: Vec<Span>) -> bool {
+        if let Some(pending) = self.pending.take() {
+            self.rows.push(pending);
+        }
+        let candidate = self.bytes + row_bytes(&row);
+        if !self.rows.is_empty()
+            && (self.rows.len() >= self.row_limit || candidate >= self.byte_limit)
+        {
+            self.pending = Some(row);
+            return true;
+        }
+        self.bytes = candidate;
+        self.rows.push(row);
+        false
+    }
+}
+
+#[derive(Default)]
+struct Warnings {
+    depth_overflow: usize,
+    parse_errors: usize,
+    unmatched_end: usize,
+    merged_overflow: usize,
+}
+
+impl Warnings {
+    fn emit(&mut self) {
+        if self.depth_overflow > 0 {
+            tracing::warn!(
+                target: "oryamd_decoders::html",
+                count = self.depth_overflow,
+                "HTML nesting limit reached; deeper tags were ignored"
+            );
+            self.depth_overflow = 0;
+        }
+        if self.parse_errors > 0 {
+            tracing::warn!(
+                target: "oryamd_decoders::html",
+                count = self.parse_errors,
+                "HTML tokenizer reported parse errors"
+            );
+            self.parse_errors = 0;
+        }
+        if self.unmatched_end > 0 {
+            tracing::warn!(
+                target: "oryamd_decoders::html",
+                count = self.unmatched_end,
+                "unmatched HTML end tags were ignored"
+            );
+            self.unmatched_end = 0;
+        }
+        if self.merged_overflow > 0 {
+            tracing::warn!(
+                target: "oryamd_decoders::html",
+                count = self.merged_overflow,
+                "too many merged cells; extra entries were dropped"
+            );
+            self.merged_overflow = 0;
+        }
+    }
+}
+
+struct ParserState {
+    events: VecDeque<Result<IrEvent, DecodeError>>,
+    stack: Vec<Frame>,
+    loose: Vec<Span>,
+    table: Option<TableState>,
+    selector: Option<Selector>,
+    selection_root: Option<usize>,
+    matched_any: bool,
+    next_table_id: u64,
+    table_limits: (usize, usize),
+    warnings: Warnings,
+    fatal: Option<DecodeError>,
+}
+
+impl ParserState {
+    fn new(selector: Option<Selector>, row_limit: usize, byte_limit: usize) -> Self {
+        Self {
+            events: VecDeque::new(),
+            stack: Vec::new(),
+            loose: Vec::new(),
+            table: None,
+            selector,
+            selection_root: None,
+            matched_any: false,
+            next_table_id: 0,
+            table_limits: (row_limit, byte_limit),
+            warnings: Warnings::default(),
+            fatal: None,
+        }
+    }
+
+    fn process(&mut self, token: Token) -> TokenSinkResult<()> {
+        if self.fatal.is_some() {
+            return TokenSinkResult::Continue;
+        }
+        match token {
+            Token::CharacterTokens(text) => {
+                self.push_text(&text, false);
+            }
+            Token::TagToken(tag) => {
+                let name = &*tag.name;
+                let attrs = tag
+                    .attrs
+                    .iter()
+                    .map(|attribute| {
+                        (
+                            (*attribute.name.local).to_owned(),
+                            attribute.value.to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if tag.kind == html5ever::tokenizer::StartTag {
+                    return self.start(&name.to_ascii_lowercase(), &attrs, tag.self_closing);
+                }
+                self.end(&name.to_ascii_lowercase());
+            }
+            Token::ParseError(_) => self.warnings.parse_errors += 1,
+            Token::DoctypeToken(_)
+            | Token::CommentToken(_)
+            | Token::NullCharacterToken
+            | Token::EOFToken => {}
+        }
+        TokenSinkResult::Continue
+    }
+
+    fn start(
+        &mut self,
+        name: &str,
+        attrs: &[(String, String)],
+        self_closing: bool,
+    ) -> TokenSinkResult<()> {
+        let depth = self.stack.len();
+        if depth >= MAX_STACK_DEPTH {
+            self.warnings.depth_overflow += 1;
+            self.stack.push(Frame {
+                name: name.to_owned(),
+                kind: FrameKind::Opaque,
+            });
+            return TokenSinkResult::Continue;
+        }
+
+        if self.selector.is_some()
+            && self.selection_root.is_none()
+            && self
+                .selector
+                .as_ref()
+                .is_some_and(|selector| selector.matches(name, attrs))
+        {
+            self.selection_root = Some(depth);
+            self.matched_any = true;
+        }
+        let active = self.selector.is_none() || self.selection_root.is_some();
+        if !active {
+            self.stack.push(Frame {
+                name: name.to_owned(),
+                kind: FrameKind::Opaque,
+            });
+            return TokenSinkResult::Continue;
+        }
+
+        if is_block_tag(name) {
+            self.flush_loose();
+        }
+
+        let mut raw_state = None;
+        let mut pushed = false;
+        match name {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level = name.as_bytes()[1] - b'0';
+                self.push(
+                    name,
+                    FrameKind::Block {
+                        spans: Vec::new(),
+                        native: true,
+                        level: Some(level),
+                        deferred: Vec::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "p" => {
+                self.push(
+                    name,
+                    FrameKind::Block {
+                        spans: Vec::new(),
+                        native: true,
+                        level: None,
+                        deferred: Vec::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "div" => {
+                self.push(
+                    name,
+                    FrameKind::Block {
+                        spans: Vec::new(),
+                        native: false,
+                        level: None,
+                        deferred: Vec::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "pre" => {
+                self.push(
+                    name,
+                    FrameKind::Code {
+                        lang: language_from_class(attrs),
+                        text: String::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "code" => {
+                self.push(
+                    name,
+                    FrameKind::Inline {
+                        kind: InlineKind::Code,
+                        spans: Vec::new(),
+                        href: String::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "strong" | "b" => {
+                self.push(
+                    name,
+                    FrameKind::Inline {
+                        kind: InlineKind::Bold,
+                        spans: Vec::new(),
+                        href: String::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "em" | "i" => {
+                self.push(
+                    name,
+                    FrameKind::Inline {
+                        kind: InlineKind::Italic,
+                        spans: Vec::new(),
+                        href: String::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "a" => {
+                self.push(
+                    name,
+                    FrameKind::Inline {
+                        kind: InlineKind::Link,
+                        spans: Vec::new(),
+                        href: attr(attrs, "href").unwrap_or("").to_owned(),
+                    },
+                );
+                pushed = true;
+            }
+            "br" => self.push_text("\n", true),
+            "hr" => self.emit_block(Block::new(BlockKind::Rule, SourceKind::Native)),
+            "img" => {
+                let src = attr(attrs, "src").unwrap_or("").to_owned();
+                let alt = attr(attrs, "alt").unwrap_or("").to_owned();
+                self.emit_block(Block::new(
+                    BlockKind::Image { src, alt },
+                    SourceKind::Native,
+                ));
+            }
+            "ul" | "ol" => {
+                let start = if name == "ol" {
+                    attr(attrs, "start")
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .unwrap_or(1)
+                } else {
+                    1
+                };
+                self.push(
+                    name,
+                    FrameKind::List {
+                        ordered: name == "ol",
+                        start,
+                        items: Vec::new(),
+                        markers: Vec::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "li" => {
+                self.push(
+                    name,
+                    FrameKind::ListItem {
+                        depth: self.list_depth().saturating_sub(1) as u8,
+                        task: None,
+                        blocks: Vec::new(),
+                        pending: Vec::new(),
+                        marker: None,
+                        deferred: Vec::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "blockquote" => {
+                self.push(
+                    name,
+                    FrameKind::Quote {
+                        blocks: Vec::new(),
+                        pending: Vec::new(),
+                    },
+                );
+                pushed = true;
+            }
+            "table" => {
+                if self.table.is_none() {
+                    let id = self.next_table_id;
+                    self.next_table_id += 1;
+                    let (row_limit, byte_limit) = self.table_limits;
+                    self.table = Some(TableState::new(id, row_limit, byte_limit));
+                }
+                self.push(name, FrameKind::Table);
+                pushed = true;
+            }
+            "thead" => {
+                if let Some(table) = &mut self.table {
+                    table.in_thead = true;
+                }
+                self.push(name, FrameKind::Opaque);
+                pushed = true;
+            }
+            "tr" => {
+                let in_thead = self.table.as_ref().is_some_and(|table| table.in_thead);
+                self.push(
+                    name,
+                    FrameKind::Row {
+                        cells: Vec::new(),
+                        in_thead,
+                    },
+                );
+                pushed = true;
+            }
+            "th" | "td" => {
+                let colspan = attr(attrs, "colspan")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, MAX_COLUMNS);
+                let rowspan = attr(attrs, "rowspan")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, MAX_COLUMNS);
+                self.push(
+                    name,
+                    FrameKind::Cell {
+                        spans: Vec::new(),
+                        align: parse_align(attrs),
+                        colspan,
+                        rowspan,
+                    },
+                );
+                pushed = true;
+            }
+            "script" => {
+                self.push(name, FrameKind::Skip);
+                raw_state = Some(RawKind::ScriptData);
+                pushed = true;
+            }
+            "style" => {
+                self.push(name, FrameKind::Skip);
+                raw_state = Some(RawKind::Rawtext);
+                pushed = true;
+            }
+            "title" | "textarea" => {
+                self.push(name, FrameKind::Skip);
+                raw_state = Some(RawKind::Rcdata);
+                pushed = true;
+            }
+            "head" => {
+                self.push(name, FrameKind::Skip);
+                pushed = true;
+            }
+            _ => {
+                self.push(name, FrameKind::Opaque);
+                pushed = true;
+            }
+        }
+        if self_closing && pushed {
+            self.end(name);
+        }
+        match raw_state {
+            Some(kind) => TokenSinkResult::RawData(kind),
+            None => TokenSinkResult::Continue,
+        }
+    }
+
+    fn end(&mut self, name: &str) {
+        let Some(position) = self.stack.iter().rposition(|frame| frame.name == name) else {
+            self.warnings.unmatched_end += 1;
+            return;
+        };
+        while self.stack.len() > position {
+            self.close_top();
+        }
+        if self
+            .selection_root
+            .is_some_and(|root| self.stack.len() <= root)
+        {
+            self.selection_root = None;
+        }
+    }
+
+    fn close_top(&mut self) {
+        let Some(Frame { name, kind }) = self.stack.pop() else {
+            return;
+        };
+        match kind {
+            FrameKind::Block {
+                spans,
+                native,
+                level,
+                deferred,
+            } => {
+                let spans = trim_spans(spans);
+                if let Some(level) = level {
+                    self.emit_block(Block::new(
+                        BlockKind::Heading { level, spans },
+                        SourceKind::Native,
+                    ));
+                } else if !spans.is_empty() {
+                    let source = if native {
+                        SourceKind::Native
+                    } else {
+                        SourceKind::Raw
+                    };
+                    self.emit_block(Block::new(BlockKind::Paragraph { spans }, source));
+                }
+                for block in deferred {
+                    self.emit_block(block);
+                }
+            }
+            FrameKind::Code { lang, text } => {
+                if !text.is_empty() {
+                    self.emit_block(Block::new(
+                        BlockKind::CodeBlock { lang, text },
+                        SourceKind::Native,
+                    ));
+                }
+            }
+            FrameKind::Inline { kind, spans, href } => {
+                let span = match kind {
+                    InlineKind::Bold => Span::Bold(spans),
+                    InlineKind::Italic => Span::Italic(spans),
+                    InlineKind::Code => Span::Code(span_text(&spans)),
+                    InlineKind::Link => Span::Link { href, spans },
+                };
+                self.emit_span(span);
+            }
+            FrameKind::Quote { blocks, pending } => {
+                let mut blocks = blocks;
+                let pending = trim_spans(pending);
+                if has_content(&pending) {
+                    blocks.push(Block::new(
+                        BlockKind::Paragraph { spans: pending },
+                        SourceKind::Raw,
+                    ));
+                }
+                if !blocks.is_empty() {
+                    self.emit_block(Block::new(BlockKind::Quote { blocks }, SourceKind::Native));
+                }
+            }
+            FrameKind::ListItem {
+                depth,
+                task,
+                mut blocks,
+                pending,
+                marker,
+                deferred,
+            } => {
+                let pending = trim_spans(pending);
+                if has_content(&pending) {
+                    blocks.push(Block::new(
+                        BlockKind::Paragraph { spans: pending },
+                        SourceKind::Raw,
+                    ));
+                }
+                blocks.extend(deferred);
+                let item = ListItem {
+                    depth,
+                    task,
+                    blocks,
+                };
+                if let Some(frame) = self
+                    .stack
+                    .iter_mut()
+                    .rev()
+                    .find(|frame| matches!(frame.kind, FrameKind::List { .. }))
+                {
+                    if let FrameKind::List { items, markers, .. } = &mut frame.kind {
+                        items.push(item);
+                        markers.push(marker.unwrap_or_default());
+                    }
+                } else {
+                    for block in item.blocks {
+                        self.emit_block(block);
+                    }
+                }
+            }
+            FrameKind::List {
+                ordered,
+                start,
+                items,
+                markers,
+            } => {
+                if !items.is_empty() {
+                    let mut annotations = Annotations::new();
+                    annotations.insert(
+                        ANNOTATION_ORIGINAL_MARKER.to_owned(),
+                        AnnotationValue::List(
+                            markers.into_iter().map(AnnotationValue::Str).collect(),
+                        ),
+                    );
+                    self.emit_block(Block::with_annotations(
+                        BlockKind::List {
+                            ordered,
+                            start,
+                            items,
+                        },
+                        SourceKind::Native,
+                        annotations,
+                    ));
+                }
+            }
+            FrameKind::Cell {
+                spans,
+                align,
+                colspan,
+                rowspan,
+            } => {
+                let cell = RowCell {
+                    spans: trim_spans(spans),
+                    align,
+                    colspan,
+                    rowspan,
+                };
+                if let Some(frame) = self
+                    .stack
+                    .iter_mut()
+                    .rev()
+                    .find(|frame| matches!(frame.kind, FrameKind::Row { .. }))
+                {
+                    if let FrameKind::Row { cells, .. } = &mut frame.kind {
+                        cells.push(cell);
+                    }
+                }
+            }
+            FrameKind::Row { cells, in_thead } => self.finish_row(cells, in_thead),
+            FrameKind::Table => self.finish_table(),
+            FrameKind::Skip => {}
+            FrameKind::Opaque => {
+                if name == "thead" {
+                    if let Some(table) = &mut self.table {
+                        table.in_thead = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_row(&mut self, cells: Vec<RowCell>, in_thead: bool) {
+        let Some(table) = self.table.as_mut() else {
+            return;
+        };
+        let header_phase = table.header.is_empty();
+        let mut spans = Vec::new();
+        let mut aligns = Vec::new();
+        let mut overflow = false;
+        for (index, cell) in cells.into_iter().enumerate() {
+            if cell.colspan > 1 || cell.rowspan > 1 {
+                if table.merged.len() < MAX_MERGED_CELLS {
+                    let row = if header_phase { 0 } else { table.next_row };
+                    table.record_merged(row, index, cell.rowspan, cell.colspan);
+                } else {
+                    overflow = true;
+                }
+            }
+            if header_phase {
+                aligns.push(cell.align);
+            }
+            spans.extend(cell.spans);
+        }
+        if overflow {
+            self.warnings.merged_overflow += 1;
+        }
+
+        if header_phase {
+            if spans.is_empty() {
+                return;
+            }
+            if spans.len() > MAX_COLUMNS {
+                self.fatal = Some(DecodeError::Format(FormatError::TableLimit(format!(
+                    "HTML table has {} columns, limit is {}",
+                    spans.len(),
+                    MAX_COLUMNS
+                ))));
+                return;
+            }
+            aligns.resize(spans.len(), Align::None);
+            let table = self.table.as_mut().expect("table is active");
+            table.header = spans;
+            table.align = aligns;
+            table.next_row = 1;
+            let _ = in_thead;
+            return;
+        }
+
+        let width = self.table.as_ref().expect("table is active").header.len();
+        if spans.len() > width && width > 0 {
+            let extra = spans
+                .split_off(width - 1)
+                .iter()
+                .map(|span| span_text(std::slice::from_ref(span)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !extra.is_empty() {
+                if let Some(Span::Text(last)) = spans.last_mut() {
+                    last.push_str(&extra);
+                }
+            }
+        }
+        spans.resize(width, Span::Text(String::new()));
+        let table = self.table.as_mut().expect("table is active");
+        let flush = table.add_row(spans);
+        if flush {
+            self.emit_chunk(false);
+        }
+    }
+
+    fn finish_table(&mut self) {
+        let Some(mut table) = self.table.take() else {
+            return;
+        };
+        if let Some(pending) = table.pending.take() {
+            table.rows.push(pending);
+        }
+        if table.header.is_empty() {
+            return;
+        }
+        self.table = Some(table);
+        self.emit_chunk(true);
+        self.table = None;
+    }
+
+    fn emit_chunk(&mut self, is_last: bool) {
+        let Some(table) = self.table.as_mut() else {
+            return;
+        };
+        let is_first = !table.emitted_any;
+        table.emitted_any = true;
+        let chunk = TableChunk {
+            table_id: table.id,
+            source: SourceKind::Native,
+            header: table.header.clone(),
+            rows: std::mem::take(&mut table.rows),
+            align: table.align.clone(),
+            is_first,
+            is_last,
+            annotations: if table.merged.is_empty() {
+                Annotations::new()
+            } else {
+                let mut annotations = Annotations::new();
+                annotations.insert(
+                    ANNOTATION_MERGED_CELLS.to_owned(),
+                    AnnotationValue::List(table.merged.clone()),
+                );
+                annotations
+            },
+        };
+        self.events.push_back(Ok(IrEvent::TableChunk(chunk)));
+    }
+
+    fn push(&mut self, name: &str, kind: FrameKind) {
+        self.stack.push(Frame {
+            name: name.to_owned(),
+            kind,
+        });
+    }
+
+    fn list_depth(&self) -> usize {
+        self.stack
+            .iter()
+            .filter(|frame| matches!(frame.kind, FrameKind::List { .. }))
+            .count()
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selector.is_none() || self.selection_root.is_some()
+    }
+
+    fn emit_block(&mut self, block: Block) {
+        if !self.is_selected()
+            || self
+                .stack
+                .iter()
+                .any(|frame| matches!(frame.kind, FrameKind::Skip))
+        {
+            return;
+        }
+        if let Some(frame) = self.stack.iter_mut().rev().find(|frame| {
+            matches!(
+                frame.kind,
+                FrameKind::Quote { .. } | FrameKind::Block { .. } | FrameKind::ListItem { .. }
+            )
+        }) {
+            match &mut frame.kind {
+                FrameKind::Quote { blocks, .. } => blocks.push(block),
+                FrameKind::Block { deferred, .. } | FrameKind::ListItem { deferred, .. } => {
+                    deferred.push(block)
+                }
+                _ => {}
+            }
+            return;
+        }
+        self.events.push_back(Ok(IrEvent::Block(block)));
+    }
+
+    fn emit_span(&mut self, span: Span) {
+        if !self.is_selected()
+            || self
+                .stack
+                .iter()
+                .any(|frame| matches!(frame.kind, FrameKind::Skip))
+        {
+            return;
+        }
+        if let Some(frame) = self
+            .stack
+            .iter_mut()
+            .rev()
+            .find(|frame| frame.kind.has_spans())
+        {
+            if let Some(spans) = frame.kind.spans_mut() {
+                append_span(spans, span);
+            }
+        } else {
+            append_span(&mut self.loose, span);
+        }
+    }
+
+    fn push_text(&mut self, text: &str, raw: bool) {
+        if !self.is_selected()
+            || self
+                .stack
+                .iter()
+                .any(|frame| matches!(frame.kind, FrameKind::Skip))
+        {
+            return;
+        }
+        let preserve = raw
+            || self
+                .stack
+                .iter()
+                .any(|frame| matches!(frame.kind, FrameKind::Code { .. }));
+        let normalized = if preserve {
+            normalize_newlines(text)
+        } else {
+            normalize_text(text)
+        };
+        if normalized.is_empty() {
+            return;
+        }
+
+        let code_index = self
+            .stack
+            .iter()
+            .rposition(|frame| matches!(frame.kind, FrameKind::Code { .. }));
+        let spans_index = self.stack.iter().rposition(|frame| frame.kind.has_spans());
+        let target = match (code_index, spans_index) {
+            (Some(code), Some(spans)) if code >= spans => Some(code),
+            (Some(code), None) => Some(code),
+            (_, spans) => spans,
+        };
+
+        if let Some(index) = target {
+            if matches!(self.stack[index].kind, FrameKind::Code { .. }) {
+                let current = match &mut self.stack[index].kind {
+                    FrameKind::Code { text: sink, .. } => sink.len(),
+                    _ => 0,
+                };
+                if current + normalized.len() > PARAGRAPH_MAX_BYTES && current > 0 {
+                    let (lang, text) = match &mut self.stack[index].kind {
+                        FrameKind::Code { lang, text } => (lang.clone(), std::mem::take(text)),
+                        _ => (None, String::new()),
+                    };
+                    self.events.push_back(Ok(IrEvent::Block(Block::new(
+                        BlockKind::CodeBlock { lang, text },
+                        SourceKind::Native,
+                    ))));
+                }
+                if let FrameKind::Code { text: sink, .. } = &mut self.stack[index].kind {
+                    sink.push_str(&normalized);
+                }
+                return;
+            }
+
+            let mut consumed = 0usize;
+            if let FrameKind::ListItem { task, marker, .. } = &mut self.stack[index].kind {
+                if task.is_none() && marker.is_none() {
+                    if let Some((done, length)) = task_marker(&normalized) {
+                        *task = Some(done);
+                        *marker = Some(normalized[..length].to_owned());
+                        consumed = length;
+                    }
+                }
+            }
+            let addition = normalized[consumed..].to_owned();
+            let spans = self.stack[index]
+                .kind
+                .spans_mut()
+                .expect("spans sink was selected");
+            if spans_bytes(spans) + addition.len() > PARAGRAPH_MAX_BYTES && !spans.is_empty() {
+                let prior = trim_spans(std::mem::take(spans));
+                if !prior.is_empty() {
+                    self.events.push_back(Ok(IrEvent::Block(Block::new(
+                        BlockKind::Paragraph { spans: prior },
+                        SourceKind::Raw,
+                    ))));
+                }
+            }
+            let spans = self.stack[index]
+                .kind
+                .spans_mut()
+                .expect("spans sink was selected");
+            append_text(spans, addition);
+        } else if !normalized.trim().is_empty() {
+            if spans_bytes(&self.loose) + normalized.len() > PARAGRAPH_MAX_BYTES
+                && !self.loose.is_empty()
+            {
+                let prior = trim_spans(std::mem::take(&mut self.loose));
+                if !prior.is_empty() {
+                    self.events.push_back(Ok(IrEvent::Block(Block::new(
+                        BlockKind::Paragraph { spans: prior },
+                        SourceKind::Raw,
+                    ))));
+                }
+            }
+            append_text(&mut self.loose, normalized);
+        }
+    }
+
+    fn flush_loose(&mut self) {
+        if self.loose.is_empty() {
+            return;
+        }
+        let spans = trim_spans(std::mem::take(&mut self.loose));
+        if has_content(&spans) {
+            self.emit_block(Block::new(BlockKind::Paragraph { spans }, SourceKind::Raw));
+        }
+    }
+
+    fn finish(&mut self) {
+        while !self.stack.is_empty() {
+            self.close_top();
+        }
+        self.flush_loose();
+        if self.table.is_some() {
+            self.finish_table();
+        }
+        if self.selector.is_some() && !self.matched_any {
+            tracing::warn!(
+                target: "oryamd_decoders::html",
+                "HTML selector matched no elements"
+            );
+        }
+        self.warnings.emit();
+    }
+}
+
+struct HtmlSink {
+    state: std::cell::RefCell<ParserState>,
+}
+
+impl TokenSink for HtmlSink {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<Self::Handle> {
+        self.state.borrow_mut().process(token)
+    }
+
+    fn end(&self) {
+        self.state.borrow_mut().finish();
+    }
+}
+
+struct HtmlIter {
+    reader: Box<dyn Read + Send>,
+    tokenizer: Tokenizer<HtmlSink>,
+    queue: BufferQueue,
+    buf: Vec<u8>,
+    carry: Vec<u8>,
+    eof: bool,
+    finished: bool,
+    fatal: Option<DecodeError>,
+}
+
+impl HtmlIter {
+    fn read_next(&mut self) -> io::Result<Option<String>> {
+        let count = self.reader.read(&mut self.buf)?;
+        if count == 0 {
+            if self.carry.is_empty() {
+                return Ok(None);
+            }
+            let tail = std::mem::take(&mut self.carry);
+            return Ok(Some(String::from_utf8_lossy(&tail).into_owned()));
+        }
+        let mut data = std::mem::take(&mut self.carry);
+        data.extend_from_slice(&self.buf[..count]);
+        Ok(Some(decode_utf8_chunk(data, &mut self.carry)))
+    }
+}
+
+impl Iterator for HtmlIter {
+    type Item = Result<IrEvent, DecodeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(error) = self.fatal.take() {
+            self.finished = true;
+            return Some(Err(error));
+        }
+        loop {
+            if let Some(event) = self.tokenizer.sink.state.borrow_mut().events.pop_front() {
+                return Some(event);
+            }
+            if let Some(error) = self.tokenizer.sink.state.borrow_mut().fatal.take() {
+                self.finished = true;
+                return Some(Err(error));
+            }
+            if self.finished {
+                return None;
+            }
+            if self.eof {
+                self.tokenizer.end();
+                self.finished = true;
+                continue;
+            }
+            match self.read_next() {
+                Ok(Some(text)) => {
+                    self.queue.push_back(StrTendril::from_slice(&text));
+                    let _ = self.tokenizer.feed(&self.queue);
+                }
+                Ok(None) => self.eof = true,
+                Err(error) => self.fatal = Some(DecodeError::Io(IoError::from(error))),
+            }
+        }
+    }
+}
+
+fn decode_utf8_chunk(bytes: Vec<u8>, carry: &mut Vec<u8>) -> String {
+    let mut data = bytes;
+    loop {
+        match String::from_utf8(data) {
+            Ok(text) => return text,
+            Err(error) => {
+                let problem = error.utf8_error();
+                let valid = problem.valid_up_to();
+                match problem.error_len() {
+                    None => {
+                        let raw = error.into_bytes();
+                        *carry = raw[valid..].to_vec();
+                        return String::from_utf8(raw[..valid].to_vec()).unwrap_or_default();
+                    }
+                    Some(length) => {
+                        let mut raw = error.into_bytes();
+                        raw.splice(valid..valid + length, "\u{FFFD}".bytes());
+                        data = raw;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn normalize_text(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.chars().all(|ch| ch.is_ascii_whitespace()) {
+        return " ".to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in normalize_newlines(text).chars() {
+        if ch.is_ascii_whitespace() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "p"
+            | "div"
+            | "ul"
+            | "ol"
+            | "li"
+            | "blockquote"
+            | "pre"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tr"
+            | "th"
+            | "td"
+            | "hr"
+            | "img"
+            | "br"
+            | "script"
+            | "style"
+            | "head"
+            | "body"
+            | "section"
+            | "article"
+    )
+}
+
+fn task_marker(text: &str) -> Option<(bool, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'[' || bytes[2] != b']' {
+        return None;
+    }
+    match bytes[1] {
+        b' ' => Some((false, 3)),
+        b'x' | b'X' => Some((true, 3)),
+        _ => None,
+    }
+}
+
+fn language_from_class(attrs: &[(String, String)]) -> Option<String> {
+    attr(attrs, "class")?
+        .split_ascii_whitespace()
+        .find_map(|token| token.strip_prefix("language-").map(str::to_owned))
+}
+
+fn parse_align(attrs: &[(String, String)]) -> Align {
+    for (key, value) in attrs {
+        if key.eq_ignore_ascii_case("align") {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "left" => return Align::Left,
+                "center" => return Align::Center,
+                "right" => return Align::Right,
+                _ => {}
+            }
+        }
+        if key.eq_ignore_ascii_case("style") {
+            if let Some(position) = value.find("text-align") {
+                let tail = &value[position + "text-align".len()..];
+                let tail = tail.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':');
+                let token = tail
+                    .split(|c: char| c == ';' || c.is_ascii_whitespace())
+                    .next()
+                    .unwrap_or("");
+                match token.to_ascii_lowercase().as_str() {
+                    "left" => return Align::Left,
+                    "center" => return Align::Center,
+                    "right" => return Align::Right,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Align::None
+}
+
+fn append_text(spans: &mut Vec<Span>, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(Span::Text(existing)) = spans.last_mut() {
+        existing.push_str(&text);
+    } else {
+        spans.push(Span::Text(text));
+    }
+}
+
+fn append_span(spans: &mut Vec<Span>, span: Span) {
+    match (spans.last_mut(), span) {
+        (Some(Span::Text(existing)), Span::Text(text)) => existing.push_str(&text),
+        (_, other) => spans.push(other),
+    }
+}
+
+fn trim_spans(mut spans: Vec<Span>) -> Vec<Span> {
+    if let Some(Span::Text(text)) = spans.last_mut() {
+        let length = text.trim_end_matches(char::is_whitespace).len();
+        text.truncate(length);
+    }
+    if let Some(Span::Text(text)) = spans.first_mut() {
+        *text = text.trim_start_matches(char::is_whitespace).to_owned();
+    }
+    spans.retain(|span| !matches!(span, Span::Text(text) if text.is_empty()));
+    spans
+}
+
+fn span_text(spans: &[Span]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        match span {
+            Span::Text(text) | Span::Code(text) => out.push_str(text),
+            Span::Bold(children) | Span::Italic(children) => out.push_str(&span_text(children)),
+            Span::Link {
+                spans: children, ..
+            } => out.push_str(&span_text(children)),
+        }
+    }
+    out
+}
+
+fn has_content(spans: &[Span]) -> bool {
+    !spans.is_empty() && span_text(spans).chars().any(|ch| !ch.is_whitespace())
+}
+
+fn spans_bytes(spans: &[Span]) -> usize {
+    spans
+        .iter()
+        .map(|span| match span {
+            Span::Text(text) | Span::Code(text) => text.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn row_bytes(row: &[Span]) -> usize {
+    spans_bytes(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use oryamd_core::{render, BlockKind, EncodingChoice, IrStream};
+    use proptest::prelude::*;
+    use tempfile::NamedTempFile;
+
+    use super::*;
+    use crate::Decoder;
+
+    fn decode_html(html: &str) -> Vec<IrEvent> {
+        decode_html_with(html, &DecodeCfg::default()).expect("decode")
+    }
+
+    fn decode_html_with(html: &str, cfg: &DecodeCfg) -> Result<Vec<IrEvent>, DecodeError> {
+        let source = ByteSource::from_cursor(html.as_bytes().to_vec());
+        HtmlDecoder::new()
+            .decode(source, cfg)
+            .and_then(|stream| stream.collect())
+    }
+
+    fn decode_bytes(bytes: Vec<u8>, cfg: &DecodeCfg) -> Result<Vec<IrEvent>, DecodeError> {
+        HtmlDecoder::new()
+            .decode(ByteSource::from_cursor(bytes), cfg)
+            .and_then(|stream| stream.collect())
+    }
+
+    fn rendered(html: &str) -> String {
+        render_events(decode_html(html))
+    }
+
+    fn render_events(events: Vec<IrEvent>) -> String {
+        let stream: IrStream = Box::new(events.into_iter().map(Ok::<_, DecodeError>));
+        let mut output = Vec::new();
+        render(stream, &mut output).expect("render");
+        String::from_utf8(output).expect("utf8")
+    }
+
+    fn blocks(events: &[IrEvent]) -> Vec<&Block> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                IrEvent::Block(block) => Some(block),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn chunks(events: &[IrEvent]) -> Vec<&TableChunk> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                IrEvent::TableChunk(chunk) => Some(chunk),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_subsequence(needle: &str, haystack: &str) -> bool {
+        let mut rest = haystack.chars();
+        needle
+            .chars()
+            .all(|ch| rest.any(|candidate| candidate == ch))
+    }
+
+    #[test]
+    fn sniff_matches_extension_and_content() {
+        let decoder = HtmlDecoder::new();
+        assert!(decoder.sniff(b"<!doctype html><html><body>x</body></html>", Some("txt")));
+        assert!(decoder.sniff(b"  <H1>Title</H1>", None));
+        assert!(decoder.sniff(b"<table><tr><td>x</td></tr></table>", Some("csv")));
+        assert!(decoder.sniff(b"plain text", Some("html")));
+        assert!(!decoder.sniff(b"plain text", Some("txt")));
+        assert!(!decoder.sniff(b"a,b\nc,d\n", Some("html")));
+    }
+
+    #[test]
+    fn empty_and_whitespace_input_yield_no_events() {
+        assert!(decode_html("").is_empty());
+        assert!(decode_html("   \n\t  ").is_empty());
+        assert!(rendered("").is_empty());
+    }
+
+    #[test]
+    fn headings_paragraphs_and_source_kinds() {
+        let events = decode_html(
+            "<h1>Title</h1><h6>Small</h6><p>Hello <strong>world</strong>.</p>\
+             <div>Loose</div>tail",
+        );
+        let blocks = blocks(&events);
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(
+            blocks[0].kind,
+            BlockKind::Heading {
+                level: 1,
+                spans: vec![Span::Text("Title".into())],
+            }
+        );
+        assert_eq!(blocks[0].source, SourceKind::Native);
+        assert_eq!(
+            blocks[1].kind,
+            BlockKind::Heading {
+                level: 6,
+                spans: vec![Span::Text("Small".into())],
+            }
+        );
+        assert_eq!(blocks[2].source, SourceKind::Native);
+        assert_eq!(
+            span_text(&match &blocks[2].kind {
+                BlockKind::Paragraph { spans } => spans.clone(),
+                other => panic!("expected paragraph, got {other:?}"),
+            }),
+            "Hello world."
+        );
+        assert_eq!(blocks[3].source, SourceKind::Raw);
+        assert_eq!(blocks[4].source, SourceKind::Raw);
+    }
+
+    #[test]
+    fn inline_spans_entities_and_relative_links() {
+        let events = decode_html(
+            "<p>A &amp; <b>bold</b> <em>it</em> <code>x=y</code> \
+             <a href=\"/rel?a=1&amp;b=2\">link</a></p>",
+        );
+        let blocks = blocks(&events);
+        let spans = match &blocks[0].kind {
+            BlockKind::Paragraph { spans } => spans,
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+        assert_eq!(
+            spans,
+            &vec![
+                Span::Text("A & ".into()),
+                Span::Bold(vec![Span::Text("bold".into())]),
+                Span::Text(" ".into()),
+                Span::Italic(vec![Span::Text("it".into())]),
+                Span::Text(" ".into()),
+                Span::Code("x=y".into()),
+                Span::Text(" ".into()),
+                Span::Link {
+                    href: "/rel?a=1&b=2".into(),
+                    spans: vec![Span::Text("link".into())],
+                },
+            ]
+        );
+        let entity_output = rendered("<p>&lt;tag&gt; &quot;q&quot; &#65;</p>");
+        assert!(
+            entity_output.contains("tag")
+                && entity_output.contains("\"q\"")
+                && entity_output.contains('A'),
+            "entities missing from {entity_output:?}"
+        );
+    }
+
+    #[test]
+    fn images_rules_and_line_breaks() {
+        let events = decode_html(
+            "<hr><img src=\"a.png\" alt=\"pic\"><img src=\"b.png\">\
+             <p>line1<br>line2</p>",
+        );
+        let blocks = blocks(&events);
+        assert_eq!(blocks[0].kind, BlockKind::Rule);
+        assert_eq!(
+            blocks[1].kind,
+            BlockKind::Image {
+                src: "a.png".into(),
+                alt: "pic".into(),
+            }
+        );
+        assert_eq!(
+            blocks[2].kind,
+            BlockKind::Image {
+                src: "b.png".into(),
+                alt: String::new(),
+            }
+        );
+        assert_eq!(
+            blocks[3].kind,
+            BlockKind::Paragraph {
+                spans: vec![Span::Text("line1\nline2".into())],
+            }
+        );
+    }
+
+    #[test]
+    fn nested_lists_and_task_markers() {
+        let events = decode_html(
+            "<ul><li>[x] done</li><li>todo<ul><li>nested</li></ul></li></ul>\
+             <ol start=\"3\"><li>third</li></ol>",
+        );
+        let blocks = blocks(&events);
+        assert_eq!(blocks.len(), 2);
+        let outer = match &blocks[0].kind {
+            BlockKind::List { items, .. } => items,
+            other => panic!("expected list, got {other:?}"),
+        };
+        assert_eq!(outer.len(), 2);
+        assert_eq!(outer[0].task, Some(true));
+        assert_eq!(outer[1].task, None);
+        assert_eq!(outer[0].depth, 0);
+        let markers = blocks[0].annotations.get(ANNOTATION_ORIGINAL_MARKER);
+        assert_eq!(
+            markers,
+            Some(&AnnotationValue::List(vec![
+                AnnotationValue::Str("[x]".into()),
+                AnnotationValue::Str(String::new()),
+            ]))
+        );
+        let nested = match &outer[1].blocks[1].kind {
+            BlockKind::List { items, .. } => items,
+            other => panic!("expected nested list, got {other:?}"),
+        };
+        assert_eq!(nested[0].depth, 1);
+        assert_eq!(nested[0].blocks.len(), 1);
+        match &blocks[1].kind {
+            BlockKind::List { ordered, start, .. } => {
+                assert!(*ordered);
+                assert_eq!(*start, 3);
+            }
+            other => panic!("expected ordered list, got {other:?}"),
+        }
+        assert_eq!(
+            rendered("<ul><li>[x] done</li><li>todo<ul><li>nested</li></ul></li></ul>"),
+            "- [x] done\n- todo\n  - nested\n"
+        );
+    }
+
+    #[test]
+    fn code_blocks_preserve_whitespace_language_and_backticks() {
+        let events = decode_html(
+            "<pre class=\"language-rust\">  let x = 1;\n```\n  indented\n</pre><code>inline</code>",
+        );
+        let blocks = blocks(&events);
+        assert_eq!(
+            blocks[0].kind,
+            BlockKind::CodeBlock {
+                lang: Some("rust".into()),
+                text: "  let x = 1;\n```\n  indented\n".into(),
+            }
+        );
+        assert_eq!(blocks[0].source, SourceKind::Native);
+        assert_eq!(
+            blocks[1].kind,
+            BlockKind::Paragraph {
+                spans: vec![Span::Code("inline".into())],
+            }
+        );
+        let output = rendered("<pre>```\ntext\n</pre>");
+        assert!(output.starts_with("````\n"));
+        assert!(output.contains("```\ntext"));
+    }
+
+    #[test]
+    fn table_with_th_align_and_merged_cells() {
+        let events = decode_html(
+            "<table><thead><tr><th align=\"left\">A</th>\
+             <th style=\"text-align: center;\">B</th></tr></thead>\
+             <tbody><tr><td colspan=\"2\" rowspan=\"2\">merged</td></tr></tbody></table>",
+        );
+        let chunks = chunks(&events);
+        assert_eq!(chunks.len(), 1);
+        let chunk = chunks[0];
+        assert!(chunk.is_first && chunk.is_last);
+        assert_eq!(chunk.table_id, 0);
+        assert_eq!(chunk.source, SourceKind::Native);
+        assert_eq!(chunk.align, [Align::Left, Align::Center]);
+        assert_eq!(span_text(&chunk.header), "AB");
+        assert_eq!(
+            chunk.annotations.get(ANNOTATION_MERGED_CELLS),
+            Some(&AnnotationValue::List(vec![AnnotationValue::List(vec![
+                AnnotationValue::Int(1),
+                AnnotationValue::Int(0),
+                AnnotationValue::Int(2),
+                AnnotationValue::Int(2),
+            ])]))
+        );
+        chunk.validate().expect("valid chunk");
+        assert_eq!(
+            render_events(events),
+            "| A | B |\n| :--- | :---: |\n| merged |  |\n"
+        );
+    }
+
+    #[test]
+    fn table_without_th_promotes_first_row_and_keeps_all_text() {
+        let html = "<table><tr><td>one</td><td>two</td></tr>\
+                    <tr><td>three</td><td>four</td></tr></table>";
+        let events = decode_html(html);
+        let chunk = chunks(&events)[0];
+        assert_eq!(span_text(&chunk.header), "onetwo");
+        assert_eq!(chunk.rows.len(), 1);
+        assert_eq!(span_text(&chunk.rows[0]), "threefour");
+        let output = rendered(html);
+        for word in ["one", "two", "three", "four"] {
+            assert!(output.contains(word), "{word} missing from {output:?}");
+        }
+    }
+
+    #[test]
+    fn multiple_chunks_render_as_one_table() {
+        let cfg = DecodeCfg {
+            table_chunk_rows: 2,
+            ..DecodeCfg::default()
+        };
+        let html = "<table><tr><th>h1</th><th>h2</th></tr>\
+                    <tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>\
+                    <tr><td>e</td><td>f</td></tr></table>";
+        let events = decode_html_with(html, &cfg).expect("decode");
+        let chunks = chunks(&events);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0].is_first && !chunks[0].is_last);
+        assert!(!chunks[1].is_first && chunks[1].is_last);
+        for chunk in &chunks {
+            assert_eq!(chunk.table_id, 0);
+            assert_eq!(chunk.header.len(), 2);
+            assert_eq!(chunk.align.len(), 2);
+            chunk.validate().expect("valid chunk");
+        }
+        assert_eq!(render_events(events), rendered(html));
+        assert_eq!(
+            rendered(html),
+            "| h1 | h2 |\n| --- | --- |\n| a | b |\n| c | d |\n| e | f |\n"
+        );
+    }
+
+    #[test]
+    fn byte_limit_and_second_table_assign_monotonic_ids() {
+        let cfg = DecodeCfg {
+            table_chunk_bytes: 4,
+            ..DecodeCfg::default()
+        };
+        let html = "<table><tr><th>a</th><th>b</th></tr>\
+                    <tr><td>aa</td><td>bb</td></tr><tr><td>cc</td><td>dd</td></tr>\
+                    </table><table><tr><th>x</th></tr><tr><td>y</td></tr></table>";
+        let events = decode_html_with(html, &cfg).expect("decode");
+        let chunks = chunks(&events);
+        assert!(chunks.len() >= 3);
+        let ids = chunks
+            .iter()
+            .map(|chunk| chunk.table_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids[0], 0);
+        assert_eq!(ids.last(), Some(&1));
+        assert!(chunks.iter().filter(|chunk| chunk.is_first).count() == 2);
+        assert!(chunks.iter().filter(|chunk| chunk.is_last).count() == 2);
+    }
+
+    #[test]
+    fn too_many_columns_is_a_format_error() {
+        let cells = "<td>x</td>".repeat(MAX_COLUMNS + 1);
+        let html = format!("<table><tr>{cells}</tr></table>");
+        match decode_html_with(&html, &DecodeCfg::default()) {
+            Err(DecodeError::Format(FormatError::TableLimit(_))) => {}
+            other => panic!("expected table limit error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn script_style_head_and_comments_are_ignored() {
+        let html = "<html><head><title>Hidden title</title><style>.x { color: red }</style>\
+                    <script>var a = 1 < 2; document.write('<p>no</p>');</script></head>\
+                    <body><p>visible</p><!-- hidden comment --></body></html>";
+        let events = decode_html(html);
+        let blocks = blocks(&events);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].kind,
+            BlockKind::Paragraph {
+                spans: vec![Span::Text("visible".into())],
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_tags_keep_their_text() {
+        let events = decode_html("<section><custom>keep <mark>this</mark></custom></section>");
+        let blocks = blocks(&events);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].kind,
+            BlockKind::Paragraph {
+                spans: vec![Span::Text("keep this".into())],
+            }
+        );
+    }
+
+    #[test]
+    fn blockquote_renders_quoted_blocks() {
+        let events = decode_html("<blockquote><p>quoted</p><p>again</p></blockquote>");
+        let blocks = blocks(&events);
+        match &blocks[0].kind {
+            BlockKind::Quote { blocks } => assert_eq!(blocks.len(), 2),
+            other => panic!("expected quote, got {other:?}"),
+        }
+        assert_eq!(render_events(events), "> quoted\n>\n> again\n");
+    }
+
+    #[test]
+    fn selector_matches_tag_class_and_id() {
+        let html = "<div class=\"a\"><p>first</p></div><p id=\"target\">second</p><p>third</p>";
+        for (selector, expected) in [
+            ("p", vec!["first", "second", "third"]),
+            ("p#target", vec!["second"]),
+            (".a", vec!["first"]),
+            ("div.a", vec!["first"]),
+        ] {
+            let cfg = DecodeCfg {
+                html_selector: Some(selector.into()),
+                ..DecodeCfg::default()
+            };
+            let events = decode_html_with(html, &cfg).expect("decode");
+            let blocks = blocks(&events);
+            let actual = blocks
+                .iter()
+                .map(|block| match &block.kind {
+                    BlockKind::Paragraph { spans } => span_text(spans),
+                    other => panic!("expected paragraph, got {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "selector {selector}");
+        }
+    }
+
+    #[test]
+    fn unsupported_and_unmatched_selectors() {
+        for selector in ["> p", "a, b", "[href]", "*", "", "p > a"] {
+            let cfg = DecodeCfg {
+                html_selector: Some(selector.into()),
+                ..DecodeCfg::default()
+            };
+            assert!(
+                matches!(
+                    decode_html_with("<p>x</p>", &cfg),
+                    Err(DecodeError::Config(_))
+                ),
+                "selector {selector:?} should be rejected"
+            );
+        }
+        let cfg = DecodeCfg {
+            html_selector: Some(".missing".into()),
+            ..DecodeCfg::default()
+        };
+        assert!(decode_html_with("<p>x</p>", &cfg)
+            .expect("decode")
+            .is_empty());
+    }
+
+    #[test]
+    fn malformed_html_does_not_panic_and_closes_on_eof() {
+        for html in [
+            "<p>unclosed",
+            "<div><p>x</div><b>y",
+            "<<<",
+            "<table><tr><td>x",
+            "<ul><li>a<li>b",
+            "<p>a</span></p>",
+            "<script>unterminated",
+        ] {
+            let _ = decode_html(html);
+        }
+        assert_eq!(rendered("<p>unclosed"), "unclosed\n");
+    }
+
+    #[test]
+    fn decodes_bom_utf8_utf16_and_windows_1251() {
+        let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+        utf8.extend_from_slice(b"<p>");
+        utf8.extend_from_slice("Привет, мир!".as_bytes());
+        utf8.extend_from_slice(b"</p>");
+        let events = decode_bytes(utf8, &DecodeCfg::default()).expect("decode");
+        assert_eq!(span_text(&paragraph_spans(&events)), "Привет, мир!");
+
+        for (bom, little_endian) in [([0xFF, 0xFE], true), ([0xFE, 0xFF], false)] {
+            let mut bytes = bom.to_vec();
+            for unit in "<p>Привет мир!</p>".encode_utf16() {
+                if little_endian {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&unit.to_be_bytes());
+                }
+            }
+            let events = decode_bytes(bytes, &DecodeCfg::default()).expect("decode");
+            assert_eq!(span_text(&paragraph_spans(&events)), "Привет мир!");
+        }
+
+        let cyrillic = "Это пример русского текста в кодировке Windows-1251. \
+                        Он содержит достаточно букв и слов, чтобы определить кодировку \
+                        статистическим методом. Привет мир, как дела?"
+            .repeat(4);
+        let source = format!("<p>{cyrillic}</p>");
+        let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode(&source);
+        let events = decode_bytes(bytes.into_owned(), &DecodeCfg::default()).expect("decode");
+        assert_eq!(span_text(&paragraph_spans(&events)), cyrillic);
+    }
+
+    #[test]
+    fn invalid_bytes_are_replaced_without_losing_text() {
+        let cfg = DecodeCfg {
+            encoding: EncodingChoice::Utf8,
+            ..DecodeCfg::default()
+        };
+        let mut bytes = b"<p>\xFFx</p>".to_vec();
+        bytes[3] = 0xFF;
+        let events = decode_bytes(bytes, &cfg).expect("decode");
+        assert_eq!(span_text(&paragraph_spans(&events)), "\u{FFFD}x");
+    }
+
+    fn paragraph_spans(events: &[IrEvent]) -> Vec<Span> {
+        match &blocks(events)[0].kind {
+            BlockKind::Paragraph { spans } => spans.clone(),
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+    }
+
+    struct TwoStepRead {
+        first: Vec<u8>,
+        rest: Vec<u8>,
+        second_read: Arc<AtomicBool>,
+    }
+
+    impl Read for TwoStepRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let source = if self.first.is_empty() {
+                self.second_read.store(true, Ordering::SeqCst);
+                &mut self.rest
+            } else {
+                &mut self.first
+            };
+            let count = source.len().min(buf.len());
+            buf[..count].copy_from_slice(&source[..count]);
+            source.drain(..count);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn first_block_arrives_before_the_second_read() {
+        let second_read = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&second_read);
+        let mut first = b"<h1>early</h1>".to_vec();
+        while first.len() < ENCODING_SAMPLE_MAX_BYTES + 64 {
+            first.extend_from_slice(b"filler ");
+        }
+        let source = ByteSource::from_reader(
+            Box::new(TwoStepRead {
+                first,
+                rest: b"<p>late</p>".to_vec(),
+                second_read: flag,
+            }),
+            4096,
+        );
+        let mut stream = HtmlDecoder::new()
+            .decode(source, &DecodeCfg::default())
+            .expect("decode");
+        let event = stream.next().expect("first event").expect("valid event");
+        assert!(!second_read.load(Ordering::SeqCst));
+        match event {
+            IrEvent::Block(block) => assert_eq!(
+                block.kind,
+                BlockKind::Heading {
+                    level: 1,
+                    spans: vec![Span::Text("early".into())],
+                }
+            ),
+            other => panic!("expected a block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn file_source_decodes_and_empty_file_is_empty() {
+        let mut file = NamedTempFile::new().expect("temp file");
+        file.write_all(b"<p>from file</p>").expect("write");
+        file.flush().expect("flush");
+        let source = ByteSource::from_path(file.path(), 0).expect("from_path");
+        let events = HtmlDecoder::new()
+            .decode(source, &DecodeCfg::default())
+            .expect("decode")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("events");
+        assert_eq!(span_text(&paragraph_spans(&events)), "from file");
+
+        let empty = NamedTempFile::new().expect("temp file");
+        let source = ByteSource::from_path(empty.path(), 0).expect("from_path");
+        let count = HtmlDecoder::new()
+            .decode(source, &DecodeCfg::default())
+            .expect("decode")
+            .count();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    #[ignore = "synthetic 12 MiB memory/backpressure check"]
+    fn large_document_keeps_memory_bounded() {
+        let html = format!("<p>{}</p>", "word ".repeat(2_400_000));
+        assert!(html.len() > 10 * 1024 * 1024);
+        let cfg = DecodeCfg {
+            table_chunk_rows: 64,
+            table_chunk_bytes: 4096,
+            ..DecodeCfg::default()
+        };
+        let events = decode_html_with(&html, &cfg).expect("decode");
+        let blocks = blocks(&events);
+        assert!(blocks.len() >= 10, "expected bounded paragraph splits");
+        let mut total = 0usize;
+        for block in &blocks {
+            match &block.kind {
+                BlockKind::Paragraph { spans } => {
+                    let size = spans_bytes(spans);
+                    assert!(size <= PARAGRAPH_MAX_BYTES);
+                    total += size;
+                }
+                other => panic!("unexpected block: {other:?}"),
+            }
+        }
+        assert!(total >= 12_000_000 - 8, "lost characters: {total}");
+        assert!(total <= 12_000_000, "unexpected extra characters: {total}");
+    }
+
+    proptest! {
+        #[test]
+        fn text_href_and_alt_characters_are_preserved(
+            chars in prop::collection::vec(
+                prop_oneof![
+                    Just('a'), Just('b'), Just('ю'), Just('я'), Just('*'), Just('|'),
+                    Just('#'), Just('<'), Just('>'), Just('\\'), Just('&'),
+                ],
+                1..30
+            )
+        ) {
+            let text: String = chars.iter().collect();
+            let escaped = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let html = format!(
+                "<p>{escaped}</p><a href=\"/{escaped}\">link</a><img src=\"x\" alt=\"{escaped}\">"
+            );
+            let output = rendered(&html);
+            let compact: String = output.chars().filter(|ch| !ch.is_whitespace()).collect();
+            let expected: String = chars.iter().filter(|ch| !ch.is_ascii_whitespace()).collect();
+            prop_assert!(is_subsequence(&expected, &compact), "output: {output:?}");
+        }
     }
 }

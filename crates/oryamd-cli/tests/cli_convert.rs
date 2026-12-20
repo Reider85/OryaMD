@@ -85,6 +85,47 @@ fn csv_conversion_is_deterministic_across_thread_counts() {
 }
 
 #[test]
+fn html_conversion_is_deterministic_and_respects_selector() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("input.html");
+    std::fs::write(
+        &path,
+        "<h1>Title</h1><p>keep</p><p class=\"drop\">skip</p>\
+         <table><tr><th>a</th><th>b</th></tr><tr><td>c</td><td>d</td></tr></table>",
+    )
+    .expect("write input");
+    let path = path.to_str().expect("utf-8 path");
+    let binary_path = assert_cmd::cargo_bin!("oryamd");
+
+    let mut outputs = Vec::new();
+    for threads in ["1", "4"] {
+        let output = std::process::Command::new(binary_path)
+            .args(["convert", path, "--threads", threads])
+            .output()
+            .expect("run binary");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("E2"));
+        outputs.push(output.stdout);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    let markdown = String::from_utf8(outputs[0].clone()).expect("utf8");
+    assert!(markdown.starts_with("# Title\n"));
+    assert!(markdown.contains("| a | b |"));
+    assert!(markdown.contains("| c | d |"));
+
+    binary()
+        .args(["convert", path, "--selector", "h1"])
+        .assert()
+        .success()
+        .stdout("# Title\n")
+        .stdout(contains("keep").not());
+}
+
+#[test]
 fn usage_errors_exit_with_code_one() {
     binary()
         .arg("convert")
