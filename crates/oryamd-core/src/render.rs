@@ -37,76 +37,124 @@ pub struct RenderStats {
     pub bytes_written: u64,
 }
 
-/// Renders an IR event stream as GFM Markdown.
+/// Incremental GFM renderer that consumes one [`IrEvent`] at a time.
 ///
-/// Events are consumed lazily: the bytes of an event reach `out` before the
-/// next event is pulled from `input`. Only reusable buffers sized for one
-/// event are kept. A table whose header is absent (empty `header` or
-/// `has_header = false`) is emitted with a row of empty header cells followed
-/// by the delimiter row; if such a table still carries header spans, they are
-/// written as its first data row so that no source characters are lost.
-/// An entirely empty table produces no output.
-pub fn render(input: IrStream, out: &mut dyn Write) -> Result<RenderStats, RenderError> {
-    let mut stats = RenderStats::default();
-    let mut validator = TableChunkValidator::new();
-    let mut pending_separator = false;
-    let mut open_table_width = 0usize;
-    let mut event_buf = String::new();
-    let mut line_buf = String::new();
+/// [`Renderer`] keeps only the state needed for the current event: the chunk
+/// protocol validator, separator flags and two reusable string buffers. It is
+/// the building block used by [`render`] and by the streaming pipeline; it never
+/// flushes a writer it does not own.
+pub struct Renderer<W: Write> {
+    out: W,
+    stats: RenderStats,
+    validator: TableChunkValidator,
+    pending_separator: bool,
+    open_table_width: usize,
+    event_buf: String,
+    line_buf: String,
+}
 
-    for event in input {
-        let event = event.map_err(map_decode_error)?;
-        validator.validate(&event).map_err(map_decode_error)?;
+impl<W: Write> Renderer<W> {
+    /// Creates a renderer writing Markdown to `out`.
+    pub fn new(out: W) -> Self {
+        Self {
+            out,
+            stats: RenderStats::default(),
+            validator: TableChunkValidator::new(),
+            pending_separator: false,
+            open_table_width: 0,
+            event_buf: String::new(),
+            line_buf: String::new(),
+        }
+    }
+
+    /// Returns the counters accumulated so far.
+    pub fn stats(&self) -> &RenderStats {
+        &self.stats
+    }
+
+    /// Renders a single event, writing its bytes to the destination immediately.
+    ///
+    /// Chunk protocol violations are reported as [`RenderError::Protocol`].
+    pub fn render_event(&mut self, event: IrEvent) -> Result<(), RenderError> {
+        self.validator.validate(&event).map_err(map_decode_error)?;
 
         let continuation = matches!(&event, IrEvent::TableChunk(chunk) if !chunk.is_first);
-        event_buf.clear();
+        self.event_buf.clear();
         match &event {
             IrEvent::Block(block) => {
-                stats.blocks += 1;
+                self.stats.blocks += 1;
                 if let BlockKind::Table { rows, .. } = &block.kind {
-                    stats.tables += 1;
-                    stats.table_rows += rows.len() as u64;
+                    self.stats.tables += 1;
+                    self.stats.table_rows += rows.len() as u64;
                 }
-                render_block(block, &mut event_buf);
+                render_block(block, &mut self.event_buf);
             }
             IrEvent::TableChunk(chunk) => {
                 if chunk.is_first {
-                    stats.tables += 1;
-                    open_table_width = table_width(&chunk.header, &chunk.align, &chunk.rows);
+                    self.stats.tables += 1;
+                    self.open_table_width = table_width(&chunk.header, &chunk.align, &chunk.rows);
                     let header_present =
                         header_is_recognized(&chunk.annotations) && !chunk.header.is_empty();
                     render_table_head(
                         &chunk.header,
                         &chunk.align,
-                        open_table_width,
+                        self.open_table_width,
                         header_present,
-                        &mut event_buf,
+                        &mut self.event_buf,
                     );
                     if !header_present && !chunk.header.is_empty() {
-                        render_row(&chunk.header, open_table_width, &mut event_buf);
+                        render_row(&chunk.header, self.open_table_width, &mut self.event_buf);
                     }
                 }
                 for row in &chunk.rows {
-                    render_row(row, open_table_width, &mut event_buf);
+                    render_row(row, self.open_table_width, &mut self.event_buf);
                 }
-                stats.table_rows += chunk.rows.len() as u64;
+                self.stats.table_rows += chunk.rows.len() as u64;
             }
         }
 
-        if event_buf.is_empty() {
-            continue;
+        if self.event_buf.is_empty() {
+            return Ok(());
         }
-        line_buf.clear();
-        if pending_separator && !continuation {
-            line_buf.push('\n');
+        self.line_buf.clear();
+        if self.pending_separator && !continuation {
+            self.line_buf.push('\n');
         }
-        line_buf.push_str(&event_buf);
-        write_all(out, &mut stats, &line_buf)?;
-        pending_separator = !matches!(&event, IrEvent::TableChunk(chunk) if !chunk.is_last);
+        self.line_buf.push_str(&self.event_buf);
+        write_all(&mut self.out, &mut self.stats, &self.line_buf)?;
+        self.pending_separator = !matches!(&event, IrEvent::TableChunk(chunk) if !chunk.is_last);
+        Ok(())
     }
 
-    validator.finish().map_err(map_decode_error)?;
-    Ok(stats)
+    /// Finishes rendering, validating that no table was left open.
+    pub fn finish(self) -> Result<RenderStats, RenderError> {
+        self.validator.finish().map_err(map_decode_error)?;
+        Ok(self.stats)
+    }
+
+    /// Consumes a whole stream lazily and returns the final counters.
+    ///
+    /// The bytes of each event reach the writer before the next event is pulled
+    /// from `input`. A table whose header is absent (empty `header` or
+    /// `has_header = false`) is emitted with a row of empty header cells followed
+    /// by the delimiter row; if such a table still carries header spans, they
+    /// are written as its first data row so that no source characters are lost.
+    pub fn render_stream(mut self, input: IrStream) -> Result<RenderStats, RenderError> {
+        for event in input {
+            let event = event.map_err(map_decode_error)?;
+            self.render_event(event)?;
+        }
+        self.finish()
+    }
+}
+
+/// Renders an IR event stream as GFM Markdown.
+///
+/// Events are consumed lazily: the bytes of an event reach `out` before the
+/// next event is pulled from `input`. Only reusable buffers sized for one
+/// event are kept. An entirely empty table produces no output.
+pub fn render(input: IrStream, out: &mut dyn Write) -> Result<RenderStats, RenderError> {
+    Renderer::new(out).render_stream(input)
 }
 
 fn map_decode_error(error: DecodeError) -> RenderError {
@@ -117,7 +165,11 @@ fn map_decode_error(error: DecodeError) -> RenderError {
     }
 }
 
-fn write_all(out: &mut dyn Write, stats: &mut RenderStats, bytes: &str) -> Result<(), RenderError> {
+fn write_all<W: Write>(
+    out: &mut W,
+    stats: &mut RenderStats,
+    bytes: &str,
+) -> Result<(), RenderError> {
     out.write_all(bytes.as_bytes())?;
     stats.bytes_written += bytes.len() as u64;
     Ok(())
