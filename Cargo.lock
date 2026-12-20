@@ -535,6 +535,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "proptest",
+ "tempfile",
  "thiserror",
  "tracing",
 ]
