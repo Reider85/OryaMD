@@ -169,6 +169,37 @@ fn oryamd_log_off_suppresses_events_but_not_markdown() {
 }
 
 #[test]
+fn txt_structure_detection_produces_heading_and_list() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("input.txt");
+    std::fs::write(&path, "Introduction\n\n1. First\n2. Second\n").expect("write input");
+    let path = path.to_str().expect("utf-8 path");
+
+    binary()
+        .args(["convert", path])
+        .assert()
+        .success()
+        .stdout("# Introduction\n\n1. First\n2. Second\n");
+
+    binary()
+        .args(["convert", path, "--detect", "off"])
+        .assert()
+        .success()
+        .stdout("Introduction\n\n1. First\n2. Second\n");
+
+    let expected = "# Introduction\n\n1. First\n2. Second\n";
+    let binary_path = assert_cmd::cargo_bin!("oryamd");
+    for threads in ["1", "4"] {
+        let output = std::process::Command::new(binary_path)
+            .args(["convert", path, "--threads", threads])
+            .output()
+            .expect("run binary");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+}
+
+#[test]
 fn info_and_debug_events_are_written_to_stderr() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("input.txt");

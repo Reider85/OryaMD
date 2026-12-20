@@ -164,7 +164,7 @@ fn run_command(args: Args) -> Result<(), PipelineError> {
             })?;
             decoder.decode(src, cfg)
         }),
-        Box::new(|stream, _cfg| stream),
+        Box::new(oryamd_detect::analyze),
     );
 
     match options.output.clone() {

@@ -1,0 +1,365 @@
+//! Streaming behavior and preservation tests for `oryamd-detect::analyze`.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use oryamd_core::{
+    Align, AnnotationValue, Block, BlockKind, DecodeError, DetectCfg, DetectMode, IrEvent,
+    IrStream, SourceKind, Span, TableChunk, TableChunkValidator, ANNOTATION_ORIGINAL_MARKER,
+    ANNOTATION_SOURCE_SYNTAX,
+};
+use proptest::prelude::*;
+
+use oryamd_detect::analyze;
+
+fn stream(events: Vec<IrEvent>) -> IrStream {
+    Box::new(events.into_iter().map(Ok))
+}
+
+fn raw(text: &str) -> IrEvent {
+    IrEvent::Block(Block::new(
+        BlockKind::Paragraph {
+            spans: vec![Span::Text(text.to_owned())],
+        },
+        SourceKind::Raw,
+    ))
+}
+
+fn native(text: &str) -> IrEvent {
+    IrEvent::Block(Block::new(
+        BlockKind::Paragraph {
+            spans: vec![Span::Text(text.to_owned())],
+        },
+        SourceKind::Native,
+    ))
+}
+
+fn collected(input: IrStream, mode: DetectMode) -> Vec<IrEvent> {
+    analyze(input, &DetectCfg { mode })
+        .map(|event| event.expect("detector must not fail on valid IR"))
+        .collect()
+}
+
+fn chunk(id: u64, header: &[&str]) -> IrEvent {
+    IrEvent::TableChunk(TableChunk {
+        table_id: id,
+        source: SourceKind::Native,
+        header: header
+            .iter()
+            .map(|value| Span::Text((*value).to_owned()))
+            .collect(),
+        rows: vec![vec![Span::Text("x".into()); header.len()]],
+        align: vec![Align::None; header.len()],
+        is_first: true,
+        is_last: true,
+        annotations: Default::default(),
+    })
+}
+
+fn spans_chars(spans: &[Span]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        match span {
+            Span::Text(text) | Span::Code(text) => out.push_str(text),
+            Span::Bold(inner) | Span::Italic(inner) => out.push_str(&spans_chars(inner)),
+            Span::Link { spans: inner, .. } => out.push_str(&spans_chars(inner)),
+        }
+    }
+    out
+}
+
+fn block_chars(block: &Block) -> String {
+    match &block.kind {
+        BlockKind::Paragraph { spans } => spans_chars(spans),
+        BlockKind::Heading { spans, .. } => {
+            let mut out = spans_chars(spans);
+            if let Some(AnnotationValue::Str(syntax)) =
+                block.annotations.get(ANNOTATION_SOURCE_SYNTAX)
+            {
+                out.push_str(syntax);
+            }
+            out
+        }
+        BlockKind::List { items, .. } => {
+            let mut out = String::new();
+            let markers = block.annotations.get(ANNOTATION_ORIGINAL_MARKER);
+            for (index, item) in items.iter().enumerate() {
+                if let Some(AnnotationValue::List(values)) = markers {
+                    if let Some(AnnotationValue::Str(marker)) = values.get(index) {
+                        out.push_str(marker);
+                    }
+                }
+                for inner in &item.blocks {
+                    out.push_str(&block_chars(inner));
+                }
+            }
+            out
+        }
+        BlockKind::Table { .. } => String::new(),
+        BlockKind::CodeBlock { text, .. } => text.clone(),
+        BlockKind::Quote { blocks } => blocks.iter().map(block_chars).collect(),
+        BlockKind::Rule => String::new(),
+        BlockKind::Image { alt, .. } => alt.clone(),
+        BlockKind::Unknown { raw, .. } => raw.clone(),
+    }
+}
+
+fn event_chars(event: &IrEvent) -> String {
+    match event {
+        IrEvent::Block(block) => block_chars(block),
+        IrEvent::TableChunk(table) => {
+            let mut out = String::new();
+            if let Some(AnnotationValue::List(lines)) =
+                table.annotations.get("original_table_lines")
+            {
+                for line in lines {
+                    if let AnnotationValue::Str(text) = line {
+                        out.push_str(text);
+                    }
+                }
+                return out;
+            }
+            for cell in &table.header {
+                out.push_str(&spans_chars(std::slice::from_ref(cell)));
+            }
+            if let Some(AnnotationValue::Str(syntax)) =
+                table.annotations.get(ANNOTATION_SOURCE_SYNTAX)
+            {
+                out.push_str(syntax);
+            }
+            for row in &table.rows {
+                for cell in row {
+                    out.push_str(&spans_chars(std::slice::from_ref(cell)));
+                }
+            }
+            out
+        }
+    }
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut rest = haystack.chars();
+    for wanted in needle.chars() {
+        if !rest.any(|character| character == wanted) {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn off_passthrough_preserves_errors_and_order() {
+    let events = vec![
+        Ok(raw("Title")),
+        Err(DecodeError::Protocol("boom".into())),
+        Ok(chunk(0, &["a", "b"])),
+    ];
+    let mut analyzed = analyze(
+        Box::new(events.into_iter()),
+        &DetectCfg {
+            mode: DetectMode::Off,
+        },
+    );
+    assert_eq!(
+        analyzed.next().expect("first event").expect("ok"),
+        raw("Title")
+    );
+    assert!(matches!(
+        analyzed.next().expect("error event"),
+        Err(DecodeError::Protocol(_))
+    ));
+    assert_eq!(
+        analyzed.next().expect("third event").expect("ok"),
+        chunk(0, &["a", "b"])
+    );
+    assert!(analyzed.next().is_none());
+}
+
+#[test]
+fn auto_leaves_native_blocks_and_table_chunks_untouched() {
+    let input = stream(vec![native("plain."), chunk(0, &["a"]), raw("plain.")]);
+    let output = collected(input, DetectMode::Auto);
+    assert_eq!(output[0], native("plain."));
+    assert_eq!(output[1], chunk(0, &["a"]));
+    assert_eq!(output[2], raw("plain."));
+}
+
+#[test]
+fn force_analyzes_native_and_skips_detected_blocks() {
+    let output = collected(stream(vec![native("Introduction")]), DetectMode::Force);
+    assert!(matches!(
+        &output[0],
+        IrEvent::Block(Block {
+            kind: BlockKind::Heading { .. },
+            source: SourceKind::Detected,
+            ..
+        })
+    ));
+
+    let detected = Block::new(
+        BlockKind::Paragraph {
+            spans: vec![Span::Text("tail".into())],
+        },
+        SourceKind::Detected,
+    );
+    let output = collected(
+        stream(vec![IrEvent::Block(detected.clone())]),
+        DetectMode::Force,
+    );
+    assert_eq!(output[0], IrEvent::Block(detected));
+}
+
+#[test]
+fn priority_is_table_then_list_then_heading() {
+    let table = collected(stream(vec![raw("a|b|c\n1|2|3\n4|5|6")]), DetectMode::Auto);
+    assert!(matches!(&table[0], IrEvent::TableChunk(_)));
+
+    let list = collected(stream(vec![raw("1. First\n2. Second")]), DetectMode::Auto);
+    assert!(matches!(
+        &list[0],
+        IrEvent::Block(Block {
+            kind: BlockKind::List { .. },
+            ..
+        })
+    ));
+
+    let heading = collected(stream(vec![raw("1. Section")]), DetectMode::Auto);
+    assert!(matches!(
+        &heading[0],
+        IrEvent::Block(Block {
+            kind: BlockKind::Heading { level: 1, .. },
+            ..
+        })
+    ));
+
+    let paragraph = collected(stream(vec![raw("| a | b |")]), DetectMode::Auto);
+    assert_eq!(paragraph[0], raw("| a | b |"));
+}
+
+#[test]
+fn one_raw_paragraph_splits_into_table_and_remainder_without_loss() {
+    let text = "Name | Age | City\n--- | --- | ---\nAlice | 30 | NY\nBob | 25 | LA\nextra tail";
+    let output = collected(stream(vec![raw(text)]), DetectMode::Auto);
+    assert_eq!(output.len(), 2);
+    assert!(matches!(&output[0], IrEvent::TableChunk(_)));
+    match &output[1] {
+        IrEvent::Block(Block {
+            kind: BlockKind::Paragraph { spans },
+            source: SourceKind::Detected,
+            ..
+        }) => assert_eq!(spans_chars(spans), "extra tail"),
+        other => panic!("expected remainder paragraph, got {other:?}"),
+    }
+    let haystack: String = output.iter().map(event_chars).collect();
+    let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(
+        is_subsequence(&needle, &haystack),
+        "needle={needle} haystack={haystack}"
+    );
+}
+
+#[test]
+fn unknown_and_unrecognized_paragraphs_pass_through() {
+    let unknown = IrEvent::Block(Block::new(
+        BlockKind::Unknown {
+            raw: "???".into(),
+            hint: None,
+        },
+        SourceKind::Raw,
+    ));
+    let paragraph = raw("Some sentence.");
+    let output = collected(
+        stream(vec![unknown.clone(), paragraph.clone()]),
+        DetectMode::Auto,
+    );
+    assert_eq!(output[0], unknown);
+    assert_eq!(output[1], paragraph);
+}
+
+struct CountingStream {
+    events: std::vec::IntoIter<IrEvent>,
+    pulled: Arc<AtomicUsize>,
+}
+
+impl Iterator for CountingStream {
+    type Item = Result<IrEvent, DecodeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.pulled.fetch_add(1, Ordering::Relaxed);
+        self.events.next().map(Ok)
+    }
+}
+
+#[test]
+fn analyze_is_lazy_on_long_streams() {
+    let events: Vec<IrEvent> = (0..100).map(|_| raw("Introduction")).collect();
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let mut analyzed = analyze(
+        Box::new(CountingStream {
+            events: events.into_iter(),
+            pulled: Arc::clone(&pulled),
+        }),
+        &DetectCfg::default(),
+    );
+    assert!(analyzed.next().is_some());
+    assert_eq!(pulled.load(Ordering::Relaxed), 1);
+    for _ in 0..99 {
+        assert!(analyzed.next().is_some());
+    }
+    assert_eq!(pulled.load(Ordering::Relaxed), 100);
+}
+
+#[test]
+fn detected_tables_keep_the_global_chunk_protocol() {
+    let input = stream(vec![chunk(0, &["a"]), raw("x|y|z\n1|2|3\n4|5|6")]);
+    let output = collected(input, DetectMode::Auto);
+    let mut validator = TableChunkValidator::new();
+    for event in &output {
+        validator.validate(event).expect("validated chunk protocol");
+    }
+    validator.finish().expect("table closed");
+    let detected = output
+        .iter()
+        .filter_map(|event| match event {
+            IrEvent::TableChunk(table) if table.source == SourceKind::Detected => {
+                Some(table.table_id)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(detected, vec![1]);
+}
+
+proptest! {
+    #[test]
+    fn preserves_non_whitespace_characters(chars in prop::collection::vec(
+        prop_oneof![
+            Just(' '), Just('\n'), Just('|'), Just('-'), Just('='), Just('.'),
+            Just('1'), Just('2'), prop::char::range('a', 'z'),
+        ],
+        1..80,
+    )) {
+        let text: String = chars.into_iter().collect();
+        let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+        let haystack: String = output.iter().map(event_chars).collect();
+        let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        prop_assert!(
+            is_subsequence(&needle, &haystack),
+            "needle={needle} haystack={haystack}"
+        );
+    }
+
+    #[test]
+    fn analyze_is_idempotent(chars in prop::collection::vec(
+        prop_oneof![
+            Just(' '), Just('\n'), Just('|'), Just('-'), Just('='), Just('.'),
+            Just('1'), Just('2'), prop::char::range('a', 'z'),
+        ],
+        1..80,
+    )) {
+        let text: String = chars.into_iter().collect();
+        let first = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+        let second = collected(stream(first.clone()), DetectMode::Auto);
+        prop_assert_eq!(format!("{first:?}"), format!("{second:?}"));
+    }
+}
