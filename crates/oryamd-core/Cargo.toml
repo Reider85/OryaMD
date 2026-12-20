@@ -1,0 +1,17 @@
+[package]
+name = "oryamd-core"
+description = "Core IR, pipeline primitives and GFM renderer for OryaMD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

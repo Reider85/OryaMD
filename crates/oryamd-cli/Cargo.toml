@@ -1,0 +1,28 @@
+[package]
+name = "oryamd-cli"
+description = "Command-line interface for OryaMD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "oryamd"
+path = "src/main.rs"
+
+[dependencies]
+oryamd-core.workspace = true
+oryamd-decoders.workspace = true
+oryamd-detect.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "oryamd-detect"
+description = "Streaming structure heuristics for OryaMD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oryamd-core.workspace = true
+memchr.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

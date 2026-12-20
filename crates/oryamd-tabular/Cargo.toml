@@ -1,0 +1,14 @@
+[package]
+name = "oryamd-tabular"
+description = "Tabular JSON/XML to Markdown mapper (BETA placeholder)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oryamd-core.workspace = true
+
+[lints]
+workspace = true

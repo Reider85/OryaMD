@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oryamd-core",
+    "crates/oryamd-decoders",
+    "crates/oryamd-tabular",
+    "crates/oryamd-detect",
+    "crates/oryamd-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+repository = "https://github.com/Reider85/OryaMD"
+
+[workspace.dependencies]
+oryamd-core = { path = "crates/oryamd-core", version = "0.1.0" }
+oryamd-decoders = { path = "crates/oryamd-decoders", version = "0.1.0" }
+oryamd-tabular = { path = "crates/oryamd-tabular", version = "0.1.0" }
+oryamd-detect = { path = "crates/oryamd-detect", version = "0.1.0" }
+
+thiserror = "2"
+memchr = "2"
+memmap2 = "0.9"
+tracing = "0.1"
+encoding_rs = "0.8"
+chardetng = "0.1"
+csv = "1"
+html5ever = "0.31"
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = "0.3"
+crossbeam-channel = "0.5"
+rayon = "1"
+
+proptest = "1"
+tempfile = "3"
+criterion = "0.5"
+assert_cmd = "2"
+predicates = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
