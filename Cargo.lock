@@ -603,6 +603,7 @@ dependencies = [
  "memchr",
  "oryamd-core",
  "proptest",
+ "tempfile",
  "tracing",
 ]
 

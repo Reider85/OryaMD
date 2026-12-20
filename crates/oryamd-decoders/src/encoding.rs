@@ -81,6 +81,7 @@ where
     output_start: usize,
     output_end: usize,
     input_exhausted: bool,
+    decoder_finished: bool,
     finished: bool,
     replacement_chunks: usize,
     on_warning: F,
@@ -102,6 +103,7 @@ where
             output_start: 0,
             output_end: 0,
             input_exhausted: false,
+            decoder_finished: false,
             finished: false,
             replacement_chunks: 0,
             on_warning,
@@ -162,11 +164,19 @@ where
                 }
             }
 
-            let (result, read, written, had_errors) = self.decoder.decode_to_utf8(
-                &self.input_buf[..self.input_end],
-                &mut self.output_buf,
-                self.input_exhausted,
-            );
+            let (result, read, written, had_errors) = if self.decoder_finished {
+                (CoderResult::InputEmpty, 0, 0, false)
+            } else {
+                let outcome = self.decoder.decode_to_utf8(
+                    &self.input_buf[..self.input_end],
+                    &mut self.output_buf,
+                    self.input_exhausted,
+                );
+                if self.input_exhausted && outcome.0 == CoderResult::InputEmpty {
+                    self.decoder_finished = true;
+                }
+                outcome
+            };
             self.input_start += read;
             self.output_start = 0;
             self.output_end = written;
@@ -304,6 +314,21 @@ mod tests {
         decoder.read_to_string(&mut output).expect("decode");
         assert_eq!(output, "Привет, мир!");
         assert!(warnings.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn trailing_incomplete_sequence_does_not_reuse_a_finished_decoder() {
+        let mut decoder = decode_to_utf8(Cursor::new(vec![0xC2]), UTF_8, |_| {});
+        let mut byte = [0u8; 1];
+        let mut output = Vec::new();
+        loop {
+            let count = decoder.read(&mut byte).expect("read");
+            if count == 0 {
+                break;
+            }
+            output.push(byte[0]);
+        }
+        assert_eq!(String::from_utf8(output).expect("utf8"), "\u{FFFD}");
     }
 
     #[test]
