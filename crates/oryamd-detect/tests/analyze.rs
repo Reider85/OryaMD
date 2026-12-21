@@ -673,7 +673,8 @@ proptest! {
     fn preserves_non_whitespace_characters(chars in prop::collection::vec(
         prop_oneof![
             Just(' '), Just('\n'), Just('|'), Just('-'), Just('='), Just('.'),
-            Just('1'), Just('2'), prop::char::range('a', 'z'),
+            Just('1'), Just('2'), Just('🎉'), Just('😀'), Just('\\'), Just('<'),
+            Just('>'), Just('&'), prop::char::range('a', 'z'),
         ],
         1..80,
     )) {
@@ -694,7 +695,8 @@ proptest! {
             Just('['), Just(']'), Just('x'), Just('X'),
             Just(' '), Just('\t'), Just('\n'),
             Just('1'), Just('2'), Just('а'), Just('б'), Just('I'), Just('§'),
-            Just('.'), Just(')'), prop::char::range('a', 'z'),
+            Just('.'), Just(')'), Just('🎉'), Just('😀'), Just('\\'), Just('<'),
+            Just('>'), Just('&'), prop::char::range('a', 'z'),
         ],
         1..60,
     )) {
@@ -713,6 +715,7 @@ proptest! {
         prop_oneof![
             Just('|'), Just('\\'), Just('-'), Just(':'), Just(';'), Just('\t'),
             Just(' '), Just('\n'), Just('1'), Just('2'), Just('а'), Just('б'),
+            Just('🎉'), Just('😀'), Just('<'), Just('>'), Just('&'),
             prop::char::range('a', 'z'),
         ],
         1..80,
@@ -732,7 +735,8 @@ proptest! {
     fn analyze_is_idempotent(chars in prop::collection::vec(
         prop_oneof![
             Just(' '), Just('\n'), Just('|'), Just('-'), Just('='), Just('.'),
-            Just('1'), Just('2'), prop::char::range('a', 'z'),
+            Just('1'), Just('2'), Just('🎉'), Just('😀'), Just('\\'), Just('<'),
+            Just('>'), Just('&'), prop::char::range('a', 'z'),
         ],
         1..80,
     )) {

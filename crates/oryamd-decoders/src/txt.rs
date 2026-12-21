@@ -539,7 +539,11 @@ mod tests {
         fn source_to_ir_preserves_non_whitespace_characters(
             lines in prop::collection::vec(
                 prop::collection::vec(
-                    prop_oneof![Just('a'), Just('b'), Just('ю'), Just('я'), Just('*'), Just('|'), Just('#')],
+                    prop_oneof![
+                        Just('a'), Just('b'), Just('ю'), Just('я'), Just('*'), Just('|'),
+                        Just('#'), Just('_'), Just('\\'), Just('<'), Just('>'), Just('&'),
+                        Just('🎉'), Just('😀'),
+                    ],
                     1..24
                 ),
                 0..12

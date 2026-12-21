@@ -21,6 +21,7 @@ tracing-subscriber.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
 tempfile.workspace = true

@@ -703,7 +703,11 @@ mod tests {
             rows in prop::collection::vec(
                 prop::collection::vec(
                     prop::collection::vec(
-                        prop_oneof![Just('a'), Just('b'), Just('ю'), Just('я'), Just('*'), Just('|'), Just('#')],
+                        prop_oneof![
+                            Just('a'), Just('b'), Just('ю'), Just('я'), Just('*'), Just('|'),
+                            Just('#'), Just('_'), Just('\\'), Just('<'), Just('>'), Just('&'),
+                            Just('🎉'), Just('😀'),
+                        ],
                         1..8
                     ),
                     4..5

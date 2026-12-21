@@ -572,6 +572,7 @@ dependencies = [
  "oryamd-decoders",
  "oryamd-detect",
  "predicates",
+ "proptest",
  "serde",
  "serde_json",
  "similar",

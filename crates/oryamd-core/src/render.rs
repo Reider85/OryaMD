@@ -1090,12 +1090,36 @@ mod tests {
         true
     }
 
+    fn arb_char() -> impl Strategy<Value = char> {
+        prop_oneof![
+            12 => prop::char::range('a', 'z'),
+            6 => prop::char::range('а', 'я'),
+            4 => prop_oneof![Just('🎉'), Just('😀'), Just('🦀')],
+            10 => prop_oneof![
+                Just('*'), Just('_'), Just('|'), Just('#'), Just('<'), Just('>'), Just('\\'),
+                Just('&'), Just(' '), Just('\t'),
+            ],
+        ]
+    }
+
     fn arb_text() -> impl Strategy<Value = String> {
-        proptest::string::string_regex("[^\\r\\n]{0,12}").expect("valid regex")
+        proptest::collection::vec(arb_char(), 0..12).prop_map(|chars| chars.into_iter().collect())
     }
 
     fn arb_code_text() -> impl Strategy<Value = String> {
-        proptest::string::string_regex("[^\\r]{0,16}").expect("valid regex")
+        proptest::collection::vec(
+            prop_oneof![
+                12 => prop::char::range('a', 'z'),
+                6 => prop::char::range('а', 'я'),
+                4 => prop_oneof![Just('🎉'), Just('😀')],
+                8 => prop_oneof![
+                    Just('`'), Just('\\'), Just('#'), Just('|'), Just(' '), Just('\t'),
+                    Just('\n'),
+                ],
+            ],
+            0..16,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
     }
 
     fn arb_span() -> impl Strategy<Value = Span> {

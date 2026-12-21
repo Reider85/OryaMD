@@ -2095,7 +2095,8 @@ mod tests {
             chars in prop::collection::vec(
                 prop_oneof![
                     Just('a'), Just('b'), Just('ю'), Just('я'), Just('*'), Just('|'),
-                    Just('#'), Just('<'), Just('>'), Just('\\'), Just('&'),
+                    Just('#'), Just('<'), Just('>'), Just('\\'), Just('&'), Just('_'),
+                    Just('🎉'), Just('😀'),
                 ],
                 1..30
             )

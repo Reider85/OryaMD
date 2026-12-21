@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 20574219650c121d2d8c83cf9561df76f1d7c32a08b03292850a709b7148f92b # shrinks to (format, doc) = (Txt, Generated { bytes: [104, 49, 124, 104, 50, 124, 104, 51, 10, 61, 61, 61], order: ['a'] })
+cc 221c6fe2f91d2266819edb7f0435a2326dd33091853e4d083787b27ceec03581 # shrinks to (format, doc) = (Txt, Generated { bytes: [104, 49, 124, 104, 50, 124, 104, 51, 10, 61, 61, 61], order: ['a'] })
+cc 08942c4b5d0bf1c675d86760c2249722a12a40c73916ea826c83db0f74da570f # shrinks to (format, doc) = (Txt, Generated { bytes: [104, 49, 124, 104, 50, 124, 104, 51, 10, 61, 61, 61], order: ['a'] })
+cc 84cf7a68e41ce70f82b581972122302deb11a63a0efabf66722a6d28f879ff35 # shrinks to (format, doc) = (Html, Generated { bytes: [60, 116, 97, 98, 108, 101, 62, 60, 116, 114, 62, 60, 116, 104, 62, 60, 47, 116, 104, 62, 60, 116, 100, 62, 60, 47, 116, 100, 62, 60, 47, 116, 114, 62, 60, 47, 116, 97, 98, 108, 101, 62, 60, 116, 97, 98, 108, 101, 62, 60, 116, 114, 62, 60, 116, 104, 62, 97, 60, 47, 116, 104, 62, 60, 116, 100, 62, 97, 60, 47, 116, 100, 62, 60, 47, 116, 114, 62, 60, 47, 116, 97, 98, 108, 101, 62], order: ['a'] })
+cc c6eb4658df7c58dd11bec5546378c631172e9d118a7384f0d2acb55406f27f67 # shrinks to (format, doc) = (Html, Generated { bytes: [60, 97, 32, 104, 114, 101, 102, 61, 34, 97, 34, 62, 60, 47, 97, 62], order: ['a'] })
+cc 77470077becc3022ff0e9e885076b89e0ded52e4a3a33c572ad2aa10e6d79d77 # shrinks to (format, doc) = (Csv, Generated { bytes: [104, 49, 59, 104, 50, 59, 104, 51, 10, 120, 59, 59, 34, 97, 10, 34, 34, 97, 34, 10], order: ['h', '1', 'h', '2', 'h', '3', 'x', 'a', '"', 'a'] })
