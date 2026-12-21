@@ -1,0 +1,524 @@
+[[case]]
+id = "txt_01_plain_utf8"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["paragraph"]
+
+[[case]]
+id = "txt_02_heading_short_utf8"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["heading", "ordinary"]
+
+[[case]]
+id = "txt_03_heading_underlined"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["heading", "underlined"]
+
+[[case]]
+id = "txt_04_heading_numbered"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["heading", "numbered"]
+
+[[case]]
+id = "txt_05_list_bullets"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["list", "bullet"]
+
+[[case]]
+id = "txt_06_list_numbered"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["list", "numbered"]
+
+[[case]]
+id = "txt_07_list_nested"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["list", "nested"]
+
+[[case]]
+id = "txt_08_list_checkboxes"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["list", "checkboxes"]
+
+[[case]]
+id = "txt_09_table_pipe_separator"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["table", "separator", "align"]
+
+[[case]]
+id = "txt_10_table_pipe_no_separator"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["table", "no-separator"]
+
+[[case]]
+id = "txt_11_table_tsv"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["table", "tsv"]
+
+[[case]]
+id = "txt_12_table_semicolon"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["table", "semicolon"]
+
+[[case]]
+id = "txt_13_pseudo_table_single"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["pseudo_table"]
+
+[[case]]
+id = "txt_14_pseudo_table_two"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["pseudo_table"]
+
+[[case]]
+id = "txt_15_two_tables_blank_line"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["table", "multiple"]
+
+[[case]]
+id = "txt_16_crlf_utf8"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["crlf", "table"]
+
+[[case]]
+id = "txt_17_bom_utf8"
+format = "txt"
+encoding = "utf8_bom"
+size_class = "small"
+categories = ["bom", "table"]
+
+[[case]]
+id = "txt_18_utf16le_bom"
+format = "txt"
+encoding = "utf16le_bom"
+size_class = "small"
+categories = ["encoding", "table"]
+
+[[case]]
+id = "txt_19_utf16be_bom"
+format = "txt"
+encoding = "utf16be_bom"
+size_class = "small"
+categories = ["encoding", "table"]
+
+[[case]]
+id = "txt_20_windows1251"
+format = "txt"
+encoding = "windows1251"
+size_class = "small"
+categories = ["encoding", "cyrillic", "table"]
+
+[[case]]
+id = "txt_21_empty"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["empty"]
+
+[[case]]
+id = "txt_22_whitespace_only"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["whitespace"]
+
+[[case]]
+id = "txt_23_long_lines"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["long_lines"]
+
+[[case]]
+id = "txt_24_malformed_bytes"
+format = "txt"
+encoding = "utf8_bom"
+size_class = "small"
+categories = ["malformed"]
+
+[[case]]
+id = "txt_25_cyrillic_utf8"
+format = "txt"
+encoding = "utf8"
+size_class = "small"
+categories = ["cyrillic", "table"]
+
+[[case]]
+id = "txt_26_medium_utf8"
+format = "txt"
+encoding = "utf8"
+size_class = "medium"
+categories = ["medium", "paragraph", "table"]
+
+[[case]]
+id = "csv_01_simple_comma"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["comma"]
+
+[[case]]
+id = "csv_02_semicolon"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["semicolon"]
+
+[[case]]
+id = "csv_03_tsv"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["tsv"]
+
+[[case]]
+id = "csv_04_quoted_delimiter"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["quotes"]
+
+[[case]]
+id = "csv_05_quoted_newline"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["quotes", "newline"]
+
+[[case]]
+id = "csv_06_escaped_quotes"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["quotes"]
+
+[[case]]
+id = "csv_07_empty_cells"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["empty_cells"]
+
+[[case]]
+id = "csv_08_ragged_short"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["ragged"]
+
+[[case]]
+id = "csv_09_ragged_long"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["ragged"]
+
+[[case]]
+id = "csv_10_only_header"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["header_only"]
+
+[[case]]
+id = "csv_11_empty"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["empty"]
+
+[[case]]
+id = "csv_12_bom_utf8"
+format = "csv"
+encoding = "utf8_bom"
+size_class = "small"
+categories = ["bom"]
+
+[[case]]
+id = "csv_13_utf16le"
+format = "csv"
+encoding = "utf16le_bom"
+size_class = "small"
+categories = ["encoding"]
+
+[[case]]
+id = "csv_14_utf16be"
+format = "csv"
+encoding = "utf16be_bom"
+size_class = "small"
+categories = ["encoding"]
+
+[[case]]
+id = "csv_15_windows1251"
+format = "csv"
+encoding = "windows1251"
+size_class = "small"
+categories = ["encoding", "cyrillic"]
+
+[[case]]
+id = "csv_16_crlf"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["crlf"]
+
+[[case]]
+id = "csv_17_cyrillic"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["cyrillic"]
+
+[[case]]
+id = "csv_18_long_line"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["long_lines"]
+
+[[case]]
+id = "csv_19_malformed"
+format = "csv"
+encoding = "utf8_bom"
+size_class = "small"
+categories = ["malformed", "ragged"]
+
+[[case]]
+id = "csv_20_delimiter_tie"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["delimiter", "semicolon"]
+
+[[case]]
+id = "csv_21_medium"
+format = "csv"
+encoding = "utf8"
+size_class = "medium"
+categories = ["medium"]
+
+[[case]]
+id = "csv_22_crlf_quoted"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["crlf", "quotes"]
+
+[[case]]
+id = "csv_23_single_column"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["single_column"]
+
+[[case]]
+id = "csv_24_empty_rows"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["empty_rows"]
+
+[[case]]
+id = "csv_25_tabs_in_cells"
+format = "csv"
+encoding = "utf8"
+size_class = "small"
+categories = ["semicolon", "quotes"]
+
+[[case]]
+id = "html_01_semantic_headings"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["headings"]
+
+[[case]]
+id = "html_02_paragraphs"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["paragraphs"]
+
+[[case]]
+id = "html_03_inline"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["inline"]
+
+[[case]]
+id = "html_04_links_images"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["links", "images"]
+
+[[case]]
+id = "html_05_list_nested"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["list", "nested"]
+
+[[case]]
+id = "html_06_ordered_list"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["list", "numbered"]
+
+[[case]]
+id = "html_07_table_th"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["table"]
+
+[[case]]
+id = "html_08_table_no_th"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["table", "no-header"]
+
+[[case]]
+id = "html_09_table_align"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["table", "align"]
+
+[[case]]
+id = "html_10_table_colspan"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["table", "merged_cells"]
+
+[[case]]
+id = "html_11_blockquote_hr"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["blockquote", "rule"]
+
+[[case]]
+id = "html_12_pre_code"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["code"]
+
+[[case]]
+id = "html_13_selector"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["selector"]
+
+[[case]]
+id = "html_14_entities"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["entities"]
+
+[[case]]
+id = "html_15_script_style"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["script_style"]
+
+[[case]]
+id = "html_16_mixed_content"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["mixed"]
+
+[[case]]
+id = "html_17_unknown_tags"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["unknown"]
+
+[[case]]
+id = "html_18_malformed"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["malformed"]
+
+[[case]]
+id = "html_19_windows1251"
+format = "html"
+encoding = "windows1251"
+size_class = "small"
+categories = ["encoding", "cyrillic", "table"]
+
+[[case]]
+id = "html_20_bom_utf8"
+format = "html"
+encoding = "utf8_bom"
+size_class = "small"
+categories = ["bom", "cyrillic"]
+
+[[case]]
+id = "html_21_empty"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["empty"]
+
+[[case]]
+id = "html_22_crlf"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["crlf"]
+
+[[case]]
+id = "html_23_medium"
+format = "html"
+encoding = "utf8"
+size_class = "medium"
+categories = ["medium", "paragraphs"]
+
+[[case]]
+id = "html_24_cyrillic"
+format = "html"
+encoding = "utf8"
+size_class = "small"
+categories = ["cyrillic", "list"]

@@ -1,0 +1,20 @@
+{
+  "tables": [
+    {
+      "header": [
+        "name",
+        "quote"
+      ],
+      "rows": [
+        [
+          "Ann",
+          "She said \"hi\""
+        ],
+        [
+          "Bob",
+          "\"quoted\""
+        ]
+      ]
+    }
+  ]
+}

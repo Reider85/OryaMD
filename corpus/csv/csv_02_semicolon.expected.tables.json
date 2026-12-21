@@ -1,0 +1,23 @@
+{
+  "tables": [
+    {
+      "header": [
+        "name",
+        "age",
+        "city"
+      ],
+      "rows": [
+        [
+          "Ann",
+          "30",
+          "Kyiv"
+        ],
+        [
+          "Bob",
+          "25",
+          "Lviv"
+        ]
+      ]
+    }
+  ]
+}

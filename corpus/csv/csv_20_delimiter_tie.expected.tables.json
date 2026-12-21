@@ -1,0 +1,20 @@
+{
+  "tables": [
+    {
+      "header": [
+        "name",
+        "note"
+      ],
+      "rows": [
+        [
+          "Ann",
+          "likes apples, pears"
+        ],
+        [
+          "Bob",
+          "prefers tea, coffee"
+        ]
+      ]
+    }
+  ]
+}

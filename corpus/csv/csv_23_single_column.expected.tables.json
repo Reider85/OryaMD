@@ -1,0 +1,17 @@
+{
+  "tables": [
+    {
+      "header": [
+        "title"
+      ],
+      "rows": [
+        [
+          "first"
+        ],
+        [
+          "second"
+        ]
+      ]
+    }
+  ]
+}

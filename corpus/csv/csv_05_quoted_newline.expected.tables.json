@@ -1,0 +1,20 @@
+{
+  "tables": [
+    {
+      "header": [
+        "name",
+        "note"
+      ],
+      "rows": [
+        [
+          "Ann",
+          "line one\nline two"
+        ],
+        [
+          "Bob",
+          "plain"
+        ]
+      ]
+    }
+  ]
+}

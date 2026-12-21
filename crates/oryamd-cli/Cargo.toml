@@ -24,6 +24,10 @@ thiserror.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
 tempfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+similar.workspace = true
 
 [lints]
 workspace = true

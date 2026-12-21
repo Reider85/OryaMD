@@ -1,0 +1,16 @@
+{
+  "tables": [
+    {
+      "header": [
+        "name",
+        "note"
+      ],
+      "rows": [
+        [
+          "Ann",
+          "has\ttab and, comma"
+        ]
+      ]
+    }
+  ]
+}

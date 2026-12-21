@@ -1,0 +1,42 @@
+{
+  "tables": [
+    {
+      "header": [
+        "Name",
+        "Age",
+        "City"
+      ],
+      "rows": [
+        [
+          "Ann",
+          "30",
+          "Kyiv"
+        ],
+        [
+          "Bob",
+          "25",
+          "Lviv"
+        ]
+      ]
+    },
+    {
+      "header": [
+        "City",
+        "Country",
+        "Population"
+      ],
+      "rows": [
+        [
+          "Kyiv",
+          "Ukraine",
+          "3000000"
+        ],
+        [
+          "Lviv",
+          "Ukraine",
+          "700000"
+        ]
+      ]
+    }
+  ]
+}

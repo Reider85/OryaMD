@@ -1,0 +1,28 @@
+{
+  "tables": [
+    {
+      "header": [
+        "Metric",
+        "Value",
+        "Unit"
+      ],
+      "rows": [
+        [
+          "alpha",
+          "100",
+          "ms"
+        ],
+        [
+          "beta",
+          "200",
+          "ms"
+        ],
+        [
+          "gamma",
+          "300",
+          "ms"
+        ]
+      ]
+    }
+  ]
+}
