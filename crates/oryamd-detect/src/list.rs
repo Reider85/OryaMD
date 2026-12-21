@@ -1,4 +1,25 @@
 //! Internal bullet and numbered list detector (tier 0/1, MVP scope).
+//!
+//! A marker is recognised only at the beginning of a line, after leading
+//! spaces or tabs. Bullets are `• — - * ▪ ·`; ordered markers are `N.`, `N)`,
+//! Cyrillic `а)`–`я)` and `А)`–`Я)`, Latin `a)`–`z)` and `A)`–`Z)`, Roman `I.`
+//! and `§`. The `N.` form is ambiguous with a heading (§5.1), so it becomes a
+//! list only in a run of at least two consecutive numbered lines; every other
+//! ordered form forms a list even from one item.
+//!
+//! Nesting is taken from the leading indent (a tab counts as four spaces) and
+//! normalised by the median gap between distinct indents inside the current
+//! list run. `ListItem.depth` is zero-based and clamped to `0..=255`.
+//! `[ ]`, `[x]` and `[X]` right after the marker set `task`; the exact marker
+//! token, including the checkbox, is kept in `original_marker`. Detected
+//! blocks are `SourceKind::Detected` with deterministic `confidence` (0.88 for
+//! a run, 0.86 for a single bullet) and `rule` annotations.
+//!
+//! MVP limitation: continuation lines are **not** glued to the previous item
+//! (that is ALPHA E6-6). An unmarked line that shares the raw paragraph with a
+//! list is emitted by the coordinator as a separate remainder `Paragraph`, so
+//! no content is lost. No `DocProfile` is used: all evidence is local to the
+//! current line window.
 
 use oryamd_core::{
     AnnotationValue, Annotations, Block, BlockKind, IrEvent, ListItem, SourceKind, Span,
@@ -76,7 +97,11 @@ fn parse_marker(line: &str) -> Option<Marker> {
                 tail,
             )
         }
-    } else if ('а'..='я').contains(&first) && rest[first.len_utf8()..].starts_with(')') {
+    } else if rest[first.len_utf8()..].starts_with(')')
+        && (('а'..='я').contains(&first)
+            || ('А'..='Я').contains(&first)
+            || first.is_ascii_alphabetic())
+    {
         (
             format!("{first})"),
             true,
@@ -103,18 +128,19 @@ fn parse_marker(line: &str) -> Option<Marker> {
     let mut text = tail.trim_start().to_owned();
 
     let checkbox = if let Some(after) = text.strip_prefix("[ ]") {
-        Some((false, after))
+        Some((false, "[ ]", after))
+    } else if let Some(after) = text.strip_prefix("[x]") {
+        Some((true, "[x]", after))
     } else {
-        text.strip_prefix("[x]")
-            .or_else(|| text.strip_prefix("[X]"))
-            .map(|after| (true, after))
+        text.strip_prefix("[X]").map(|after| (true, "[X]", after))
     };
-    let task = checkbox.map(|(value, _)| value);
-    if let Some((_, after)) = checkbox {
+    let task = checkbox.map(|(value, _, _)| value);
+    if let Some((_, marker, after)) = checkbox {
         if !after.is_empty() && !after.starts_with(char::is_whitespace) {
             return None;
         }
-        token.push_str(if task == Some(true) { " [x]" } else { " [ ]" });
+        token.push(' ');
+        token.push_str(marker);
         text = after.trim_start().to_owned();
     }
 
@@ -235,6 +261,58 @@ mod tests {
         }
     }
 
+    fn annotations(event: &IrEvent) -> &Annotations {
+        match event {
+            IrEvent::Block(block) => &block.annotations,
+            other => panic!("expected block, got {other:?}"),
+        }
+    }
+
+    fn confidence(event: &IrEvent) -> f64 {
+        match annotations(event).get(oryamd_core::ANNOTATION_CONFIDENCE) {
+            Some(AnnotationValue::Float(value)) => *value,
+            _ => 0.0,
+        }
+    }
+
+    fn rule(event: &IrEvent) -> Option<&str> {
+        match annotations(event).get(oryamd_core::ANNOTATION_RULE) {
+            Some(AnnotationValue::Str(value)) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    fn marker_tokens(event: &IrEvent) -> Vec<String> {
+        let Some(AnnotationValue::List(values)) =
+            annotations(event).get(ANNOTATION_ORIGINAL_MARKER)
+        else {
+            return Vec::new();
+        };
+        values
+            .iter()
+            .filter_map(|value| match value {
+                AnnotationValue::Str(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn item_text(item: &ListItem) -> String {
+        item.blocks
+            .iter()
+            .map(|block| match &block.kind {
+                BlockKind::Paragraph { spans } => spans
+                    .iter()
+                    .map(|span| match span {
+                        Span::Text(text) => text.as_str(),
+                        _ => "",
+                    })
+                    .collect::<String>(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
     #[test]
     fn every_bullet_marker_is_detected() {
         for marker in BULLETS {
@@ -309,7 +387,131 @@ mod tests {
     fn marker_line_detection_matches_parse() {
         assert!(is_marker_line("• item"));
         assert!(is_marker_line("  - item"));
+        assert!(is_marker_line("а) item"));
+        assert!(is_marker_line("§ item"));
         assert!(!is_marker_line("plain text"));
         assert!(!is_marker_line("---"));
+        assert!(!is_marker_line("-item"));
+    }
+
+    #[test]
+    fn localized_ordered_markers_form_single_item_lists() {
+        for marker in [
+            "а)", "б)", "я)", "А)", "Я)", "a)", "z)", "A)", "Z)", "I.", "§",
+        ] {
+            let found = detect(&[line(&format!("{marker} item"))])
+                .unwrap_or_else(|| panic!("marker {marker} must be recognized"));
+            let (ordered, start, items) = list_kind(&found.events[0]);
+            assert!(ordered, "{marker}");
+            assert_eq!(start, 1, "{marker}");
+            assert_eq!(items.len(), 1, "{marker}");
+            assert_eq!(item_text(&items[0]), "item");
+            assert_eq!(marker_tokens(&found.events[0]), vec![marker], "{marker}");
+            assert_eq!(rule(&found.events[0]), Some(RULE_LIST_NUMBERED));
+        }
+    }
+
+    #[test]
+    fn checkbox_markers_are_preserved_verbatim() {
+        for (checkbox, task) in [
+            ("[ ]", Some(false)),
+            ("[x]", Some(true)),
+            ("[X]", Some(true)),
+        ] {
+            let found = detect(&[line(&format!("- {checkbox} done"))]).expect("task list");
+            let (_, _, items) = list_kind(&found.events[0]);
+            assert_eq!(items[0].task, task, "{checkbox}");
+            assert_eq!(item_text(&items[0]), "done");
+            assert_eq!(
+                marker_tokens(&found.events[0]),
+                vec![format!("- {checkbox}")]
+            );
+        }
+    }
+
+    #[test]
+    fn single_bullet_is_a_list_but_empty_runs_are_not() {
+        let found = detect(&[line("• item")]).expect("single bullet");
+        let (ordered, _, items) = list_kind(&found.events[0]);
+        assert!(!ordered);
+        assert_eq!(items.len(), 1);
+        assert_eq!(confidence(&found.events[0]), LIST_SINGLE_CONFIDENCE);
+        assert_eq!(rule(&found.events[0]), Some(RULE_LIST_BULLET));
+
+        assert!(detect(&[]).is_none());
+        assert!(detect(&[line("")]).is_none());
+        assert!(detect(&[line("plain text")]).is_none());
+        assert!(detect(&[line("---")]).is_none());
+        assert!(detect(&[line("=== Section 2 ===")]).is_none());
+    }
+
+    #[test]
+    fn marker_requires_a_separator_or_end_of_line() {
+        assert!(detect(&[line("-item")]).is_none());
+        assert!(detect(&[line("1.item")]).is_none());
+        assert!(detect(&[line("•item")]).is_none());
+        let found = detect(&[line("-\titem")]).expect("tab separator");
+        let (_, _, items) = list_kind(&found.events[0]);
+        assert_eq!(item_text(&items[0]), "item");
+    }
+
+    #[test]
+    fn unmarked_lines_are_not_consumed() {
+        let found = detect(&[line("- first"), line("plain tail"), line("- second")])
+            .expect("list must stop at the unmarked line");
+        assert_eq!(found.consumed, 1);
+        let (_, _, items) = list_kind(&found.events[0]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(item_text(&items[0]), "first");
+    }
+
+    #[test]
+    fn grouping_closes_on_type_change_and_blank_line() {
+        let mixed = detect(&[line("- a"), line("1. b")]).expect("bullet list");
+        assert_eq!(mixed.consumed, 1);
+        let blank = detect(&[line("- a"), line(""), line("- b")]).expect("bullet list");
+        assert_eq!(blank.consumed, 1);
+    }
+
+    #[test]
+    fn start_and_confidence_come_from_the_numbered_run() {
+        let found = detect(&[line("3. third"), line("4. fourth")]).expect("numbered list");
+        let (_, start, items) = list_kind(&found.events[0]);
+        assert_eq!(start, 3);
+        assert_eq!(items.len(), 2);
+        assert_eq!(confidence(&found.events[0]), LIST_CONFIDENCE);
+        assert_eq!(rule(&found.events[0]), Some(RULE_LIST_NUMBERED));
+        assert_eq!(
+            marker_tokens(&found.events[0]),
+            vec!["3.".to_owned(), "4.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn depth_is_normalized_by_the_median_gap_and_clamped() {
+        let found = detect(&[
+            line("- a"),
+            line("  - b"),
+            line("    - c"),
+            line("        - d"),
+        ])
+        .expect("nested list");
+        let (_, _, items) = list_kind(&found.events[0]);
+        let depths: Vec<u8> = items.iter().map(|item| item.depth).collect();
+        assert_eq!(depths, vec![0, 1, 2, 4]);
+
+        let mixed = detect(&[line("- a"), line(" \t- b")]).expect("mixed indent");
+        let (_, _, items) = list_kind(&mixed.events[0]);
+        assert_eq!(items[1].depth, 1);
+
+        let deep = detect(&[
+            line("- a"),
+            line("  - b"),
+            line("    - c"),
+            line(&format!("{}- d", " ".repeat(2000))),
+        ])
+        .expect("deep list");
+        let (_, _, items) = list_kind(&deep.events[0]);
+        assert_eq!(items[3].depth, 255);
     }
 }

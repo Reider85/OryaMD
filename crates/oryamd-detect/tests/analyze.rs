@@ -482,6 +482,144 @@ fn list_and_table_lines_are_not_headings() {
 }
 
 #[test]
+fn list_markers_are_detected_with_annotations() {
+    let output = collected(
+        stream(vec![raw("- first\n  - nested\n- second")]),
+        DetectMode::Auto,
+    );
+    assert_eq!(output.len(), 1);
+    match &output[0] {
+        IrEvent::Block(Block {
+            kind:
+                BlockKind::List {
+                    ordered,
+                    start,
+                    items,
+                },
+            source: SourceKind::Detected,
+            annotations,
+        }) => {
+            assert!(!ordered);
+            assert_eq!(*start, 1);
+            assert_eq!(items.len(), 3);
+            assert_eq!(
+                items.iter().map(|item| item.depth).collect::<Vec<_>>(),
+                vec![0, 1, 0]
+            );
+            assert!(matches!(
+                annotations.get(oryamd_core::ANNOTATION_CONFIDENCE),
+                Some(AnnotationValue::Float(value)) if *value >= 0.8
+            ));
+            assert!(matches!(
+                annotations.get(oryamd_core::ANNOTATION_RULE),
+                Some(AnnotationValue::Str(value)) if value.starts_with("list_")
+            ));
+            assert!(matches!(
+                annotations.get(ANNOTATION_ORIGINAL_MARKER),
+                Some(AnnotationValue::List(values)) if values.len() == items.len()
+            ));
+        }
+        other => panic!("expected detected list, got {other:?}"),
+    }
+}
+
+#[test]
+fn off_passthrough_and_force_mode_for_list_paragraphs() {
+    let raw_list = raw("- item");
+    let off = collected(stream(vec![raw_list.clone()]), DetectMode::Off);
+    assert_eq!(off, vec![raw_list]);
+
+    let native_list = native("- item");
+    let auto = collected(stream(vec![native_list.clone()]), DetectMode::Auto);
+    assert_eq!(auto, vec![native_list.clone()]);
+
+    let force = collected(stream(vec![native_list]), DetectMode::Force);
+    assert!(matches!(
+        &force[0],
+        IrEvent::Block(Block {
+            kind: BlockKind::List { .. },
+            source: SourceKind::Detected,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn list_and_unmarked_tail_are_split_without_loss() {
+    let text = "- first\nplain tail";
+    let output = collected(stream(vec![raw(text)]), DetectMode::Auto);
+    assert_eq!(output.len(), 2);
+    assert!(matches!(
+        &output[0],
+        IrEvent::Block(Block {
+            kind: BlockKind::List { .. },
+            ..
+        })
+    ));
+    match &output[1] {
+        IrEvent::Block(Block {
+            kind: BlockKind::Paragraph { spans },
+            ..
+        }) => assert_eq!(spans_chars(spans), "plain tail"),
+        other => panic!("expected remainder paragraph, got {other:?}"),
+    }
+    let haystack: String = output.iter().map(event_chars).collect();
+    let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(
+        is_subsequence(&needle, &haystack),
+        "needle={needle} haystack={haystack}"
+    );
+}
+
+#[test]
+fn numbering_conflict_series_vs_single_heading() {
+    let list = collected(stream(vec![raw("1. First\n2. Second")]), DetectMode::Auto);
+    assert!(matches!(
+        &list[0],
+        IrEvent::Block(Block {
+            kind: BlockKind::List { .. },
+            ..
+        })
+    ));
+
+    let heading = collected(stream(vec![raw("1. Section")]), DetectMode::Auto);
+    assert!(matches!(
+        &heading[0],
+        IrEvent::Block(Block {
+            kind: BlockKind::Heading { level: 1, .. },
+            ..
+        })
+    ));
+
+    for marker in ["1)", "а)", "I.", "§"] {
+        let text = format!("{marker} only");
+        let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+        assert!(
+            matches!(
+                &output[0],
+                IrEvent::Block(Block {
+                    kind: BlockKind::List { .. },
+                    ..
+                })
+            ),
+            "{marker}"
+        );
+    }
+}
+
+#[test]
+fn list_detection_is_idempotent() {
+    let input = vec![
+        raw("- first\n  - nested"),
+        raw("1. One\n2. Two"),
+        raw("- [x] done"),
+    ];
+    let first = collected(stream(input), DetectMode::Auto);
+    let second = collected(stream(first.clone()), DetectMode::Auto);
+    assert_eq!(format!("{first:?}"), format!("{second:?}"));
+}
+
+#[test]
 fn heading_detection_respects_off_mode_and_is_idempotent() {
     let input = vec![
         raw("Title\n===\nbody"),
@@ -504,6 +642,27 @@ proptest! {
             Just('1'), Just('2'), prop::char::range('a', 'z'),
         ],
         1..80,
+    )) {
+        let text: String = chars.into_iter().collect();
+        let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+        let haystack: String = output.iter().map(event_chars).collect();
+        let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        prop_assert!(
+            is_subsequence(&needle, &haystack),
+            "needle={needle} haystack={haystack}"
+        );
+    }
+
+    #[test]
+    fn list_markup_preserves_non_whitespace_characters(chars in prop::collection::vec(
+        prop_oneof![
+            Just('•'), Just('—'), Just('▪'), Just('·'), Just('-'), Just('*'),
+            Just('['), Just(']'), Just('x'), Just('X'),
+            Just(' '), Just('\t'), Just('\n'),
+            Just('1'), Just('2'), Just('а'), Just('б'), Just('I'), Just('§'),
+            Just('.'), Just(')'), prop::char::range('a', 'z'),
+        ],
+        1..60,
     )) {
         let text: String = chars.into_iter().collect();
         let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
