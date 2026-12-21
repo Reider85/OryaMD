@@ -331,6 +331,40 @@ fn detected_tables_keep_the_global_chunk_protocol() {
 }
 
 #[test]
+fn blank_line_separates_two_detected_tables() {
+    let first = "Name | Age | City\n--- | --- | ---\nAlice | 30 | NY\nBob | 25 | LA";
+    let second = "A; B; C\n1; 2; 3\n4; 5; 6";
+    let output = collected(
+        stream(vec![raw(first), raw(""), raw(second)]),
+        DetectMode::Auto,
+    );
+    let ids = output
+        .iter()
+        .filter_map(|event| match event {
+            IrEvent::TableChunk(chunk) if chunk.source == SourceKind::Detected => {
+                Some((chunk.table_id, chunk.is_first, chunk.is_last))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec![(0, true, true), (1, true, true)]);
+    let mut validator = TableChunkValidator::new();
+    for event in &output {
+        validator.validate(event).expect("valid chunk protocol");
+    }
+    validator.finish().expect("tables closed");
+    let haystack: String = output.iter().map(event_chars).collect();
+    let needle: String = format!("{first}{second}")
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    assert!(
+        is_subsequence(&needle, &haystack),
+        "needle={needle} haystack={haystack}"
+    );
+}
+
+#[test]
 fn heading_rules_through_analyze() {
     for (text, level) in [
         ("Introduction", 1),
@@ -665,6 +699,26 @@ proptest! {
         1..60,
     )) {
         let text: String = chars.into_iter().collect();
+        let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+        let haystack: String = output.iter().map(event_chars).collect();
+        let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        prop_assert!(
+            is_subsequence(&needle, &haystack),
+            "needle={needle} haystack={haystack}"
+        );
+    }
+
+    #[test]
+    fn table_markup_preserves_non_whitespace_characters(chars in prop::collection::vec(
+        prop_oneof![
+            Just('|'), Just('\\'), Just('-'), Just(':'), Just(';'), Just('\t'),
+            Just(' '), Just('\n'), Just('1'), Just('2'), Just('а'), Just('б'),
+            prop::char::range('a', 'z'),
+        ],
+        1..80,
+    )) {
+        let body: String = chars.into_iter().collect();
+        let text = format!("h1|h2|h3\n{body}\n1|2|3\n4|5|6");
         let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
         let haystack: String = output.iter().map(event_chars).collect();
         let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();

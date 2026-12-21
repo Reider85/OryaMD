@@ -1,4 +1,24 @@
 //! Internal tier 0/1 table detector over delimiter-separated text lines.
+//!
+//! Candidate lines are found with `memchr3` over `|`, `\t` and `;`; a candidate
+//! needs at least two unescaped delimiters, so `\|` does not count for `|`.
+//! A table is a run of at least three consecutive, non-empty candidate lines
+//! with the same column count; a blank line or a non-candidate closes the run,
+//! which is why two tables need an intervening paragraph or blank line.
+//!
+//! A pipe separator row such as `| --- | :---: |` is consumed as markup, not
+//! emitted as a data row: its `:`-marks become [`Align`] values and the row is
+//! kept in `source_syntax`. Without a separator the first textual row becomes
+//! the header only when lower rows contain numbers; otherwise the table is
+//! headerless and carries `has_header = false`. Cell text is split on
+//! unescaped delimiters and trimmed of whitespace; for `|` the backslash of
+//! `\|` is deliberately kept in the cell text so no non-whitespace source
+//! character is lost (§2.5 of the MVP contract). Rows are padded to the table
+//! width and emitted as streamed [`TableChunk`] events that repeat `header`
+//! and `align` and respect `is_first`/`is_last`.
+//!
+//! Scope is tier 0/1 only: no X-coordinate clustering, no repair of ragged
+//! grids and no `DocProfile`; all evidence is local to the current line window.
 
 use memchr::memchr3;
 
@@ -9,7 +29,8 @@ use oryamd_core::{
 
 use crate::rules::{
     detection, with_detection, Detection, RULE_TABLE_CONSISTENT, RULE_TABLE_SEPARATOR,
-    TABLE_CONFIDENCE,
+    TABLE_CONFIDENCE, TABLE_CONFIDENCE_MAX, TABLE_MIN_CONFIDENCE, TABLE_ROW_BONUS,
+    TABLE_SEPARATOR_BONUS,
 };
 
 const DELIMITERS: &[u8] = b"|\t;";
@@ -147,14 +168,14 @@ pub(crate) fn detect(
     if end < 3 {
         return None;
     }
-    Some(build(
+    build(
         &lines[..end],
         delimiter,
         width,
         chunk_rows.max(1),
         chunk_bytes.max(1),
         table_id,
-    ))
+    )
 }
 
 fn build(
@@ -164,7 +185,7 @@ fn build(
     chunk_rows: usize,
     chunk_bytes: usize,
     table_id: &mut u64,
-) -> Detection {
+) -> Option<Detection> {
     let separator = run
         .iter()
         .position(|line| separator_aligns(line, delimiter).is_some_and(|a| a.len() == width));
@@ -202,9 +223,17 @@ fn build(
         .map(|line| fit_cells(split_cells(line, delimiter), width))
         .collect();
     let extra_rows = rows.len().saturating_sub(1).min(20) as f64;
-    let confidence =
-        (TABLE_CONFIDENCE + if separator.is_some() { 0.05 } else { 0.0 } + 0.01 * extra_rows)
-            .min(0.99);
+    let confidence = (TABLE_CONFIDENCE
+        + if separator.is_some() {
+            TABLE_SEPARATOR_BONUS
+        } else {
+            0.0
+        }
+        + TABLE_ROW_BONUS * extra_rows)
+        .min(TABLE_CONFIDENCE_MAX);
+    if confidence < TABLE_MIN_CONFIDENCE {
+        return None;
+    }
 
     let mut annotations = Annotations::new();
     with_detection(
@@ -273,7 +302,7 @@ fn build(
             })
         })
         .collect();
-    detection(events, run.len())
+    Some(detection(events, run.len()))
 }
 
 #[cfg(test)]
@@ -401,5 +430,71 @@ mod tests {
         assert_eq!(memchr3(b'|', b'\t', b';', b"a|b"), Some(1));
         assert!(is_table_candidate("a|b|c"));
         assert!(!is_table_candidate("plain text"));
+    }
+
+    #[test]
+    fn separator_marks_all_align_variants() {
+        let input = lines(&[
+            "a|b|c|d|e",
+            ":---|---|:---:|---:|---",
+            "1|2|3|4|5",
+            "6|7|8|9|10",
+        ]);
+        let mut id = 0;
+        let found = detect(&input, 4096, 1024 * 1024, &mut id).expect("table");
+        let chunks = table_events(&found);
+        assert_eq!(
+            chunks[0].align,
+            vec![
+                Align::Left,
+                Align::None,
+                Align::Center,
+                Align::Right,
+                Align::None,
+            ]
+        );
+        assert_eq!(chunks[0].rows.len(), 2);
+        assert_eq!(
+            chunks[0].annotations.get(oryamd_core::ANNOTATION_RULE),
+            Some(&AnnotationValue::Str(RULE_TABLE_SEPARATOR.into()))
+        );
+    }
+
+    #[test]
+    fn headerless_table_records_has_header_false() {
+        let input = lines(&["1|2|3", "4|5|6", "7|8|9"]);
+        let mut id = 0;
+        let found = detect(&input, 4096, 1024 * 1024, &mut id).expect("table");
+        let chunks = table_events(&found);
+        assert!(chunks[0].header.is_empty());
+        assert_eq!(chunks[0].rows.len(), 3);
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_HAS_HEADER),
+            Some(&AnnotationValue::Bool(false))
+        );
+        assert_eq!(
+            chunks[0].annotations.get(oryamd_core::ANNOTATION_RULE),
+            Some(&AnnotationValue::Str(RULE_TABLE_CONSISTENT.into()))
+        );
+    }
+
+    #[test]
+    fn confidence_clears_documented_threshold() {
+        assert_eq!(TABLE_MIN_CONFIDENCE, 0.70);
+        for input in [
+            lines(&["Name|Age|City", "---|---|---", "Alice|30|NY", "Bob|25|LA"]),
+            lines(&["1|2|3", "4|5|6", "7|8|9"]),
+        ] {
+            let mut id = 0;
+            let found = detect(&input, 4096, 1024 * 1024, &mut id).expect("table");
+            for chunk in table_events(&found) {
+                let confidence = match chunk.annotations.get(oryamd_core::ANNOTATION_CONFIDENCE) {
+                    Some(AnnotationValue::Float(value)) => *value,
+                    other => panic!("missing confidence: {other:?}"),
+                };
+                assert!(confidence >= TABLE_MIN_CONFIDENCE, "{confidence}");
+                assert!(confidence <= TABLE_CONFIDENCE_MAX, "{confidence}");
+            }
+        }
     }
 }

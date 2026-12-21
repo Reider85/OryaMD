@@ -13,7 +13,21 @@ pub(crate) const HEADING_UNDERLINE_CONFIDENCE: f64 = 0.98;
 pub(crate) const HEADING_NUMBERING_CONFIDENCE: f64 = 0.90;
 pub(crate) const LIST_CONFIDENCE: f64 = 0.88;
 pub(crate) const LIST_SINGLE_CONFIDENCE: f64 = 0.86;
+/// Base score for a run of consistent delimiter-separated lines.
 pub(crate) const TABLE_CONFIDENCE: f64 = 0.72;
+/// Score bonus for a recognized pipe separator row.
+pub(crate) const TABLE_SEPARATOR_BONUS: f64 = 0.05;
+/// Score bonus per data row beyond the first, capped at 20 rows.
+pub(crate) const TABLE_ROW_BONUS: f64 = 0.01;
+/// Upper bound of the deterministic table confidence.
+pub(crate) const TABLE_CONFIDENCE_MAX: f64 = 0.99;
+/// Minimum table confidence: a candidate below it is rejected without emitting chunks.
+///
+/// The formula is `TABLE_CONFIDENCE + TABLE_SEPARATOR_BONUS (when a separator
+/// row is present) + TABLE_ROW_BONUS * min(data_rows - 1, 20)`, clamped to
+/// `TABLE_CONFIDENCE_MAX`. With the base score of 0.72 every accepted run
+/// clears this threshold, so the check is an explicit early exit.
+pub(crate) const TABLE_MIN_CONFIDENCE: f64 = 0.70;
 
 pub(crate) const RULE_TABLE_SEPARATOR: &str = "table_separator";
 pub(crate) const RULE_TABLE_CONSISTENT: &str = "table_consistent";
