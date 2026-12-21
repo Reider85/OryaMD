@@ -3,8 +3,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::error::ErrorKind;
@@ -63,7 +65,8 @@ struct Args {
 #[derive(Debug, Subcommand)]
 enum Command {
     Convert {
-        input: PathBuf,
+        #[arg(required = true)]
+        input: Vec<PathBuf>,
         #[arg(long, value_enum, default_value = "auto")]
         format: CliFormat,
         #[arg(long, value_enum, default_value = "auto")]
@@ -72,10 +75,164 @@ enum Command {
         selector: Option<String>,
         #[arg(long, short)]
         output: Option<PathBuf>,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = default_threads())]
         threads: usize,
     },
     Formats,
+}
+
+/// Default worker count derived from the available parallelism.
+fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |count| count.get())
+}
+
+/// Output destination after resolving `-o` against the input list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedOutput {
+    Stdout,
+    File(PathBuf),
+    Directory(PathBuf),
+}
+
+fn config_error(message: impl Into<String>) -> PipelineError {
+    PipelineError::Config(ConfigError::Other(message.into()))
+}
+
+fn looks_like_directory(path: &Path) -> bool {
+    let text = path.as_os_str().to_string_lossy();
+    path.is_dir()
+        || text.ends_with(std::path::MAIN_SEPARATOR)
+        || (std::path::MAIN_SEPARATOR != '/' && text.ends_with('/'))
+}
+
+fn resolve_output(
+    output: Option<PathBuf>,
+    inputs: &[PathBuf],
+) -> Result<ResolvedOutput, PipelineError> {
+    let Some(path) = output else {
+        if inputs.len() > 1 {
+            return Err(config_error(
+                "several inputs require -o to an existing directory",
+            ));
+        }
+        return Ok(ResolvedOutput::Stdout);
+    };
+    if looks_like_directory(&path) {
+        if !path.is_dir() {
+            return Err(config_error(format!(
+                "output directory does not exist: {}",
+                path.display()
+            )));
+        }
+        return Ok(ResolvedOutput::Directory(path));
+    }
+    if inputs.len() > 1 {
+        return Err(config_error(
+            "-o must be an existing directory for several inputs",
+        ));
+    }
+    Ok(ResolvedOutput::File(path))
+}
+
+fn validate_inputs(inputs: &[PathBuf]) -> Result<(), PipelineError> {
+    for input in inputs {
+        if input.is_dir() {
+            return Err(PipelineError::Decode(DecodeError::Unsupported(
+                Unsupported::Format(format!(
+                    "directory inputs are not supported: {}",
+                    input.display()
+                )),
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn output_paths(
+    inputs: &[PathBuf],
+    output: &ResolvedOutput,
+) -> Result<Vec<Option<PathBuf>>, PipelineError> {
+    let mut paths = Vec::with_capacity(inputs.len());
+    let mut seen = BTreeSet::new();
+    for input in inputs {
+        let path = match output {
+            ResolvedOutput::Stdout => None,
+            ResolvedOutput::File(path) => Some(path.clone()),
+            ResolvedOutput::Directory(dir) => {
+                let mut name =
+                    PathBuf::from(input.file_stem().unwrap_or_else(|| OsStr::new("input")));
+                name.set_extension("md");
+                Some(dir.join(name))
+            }
+        };
+        if let Some(path) = &path {
+            let key = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            if !seen.insert(key) {
+                return Err(config_error(format!(
+                    "output name collision: {}",
+                    path.display()
+                )));
+            }
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+/// A sibling temporary file that is removed unless conversion succeeds.
+struct TempOutput {
+    final_path: PathBuf,
+    temp_path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl TempOutput {
+    fn new(final_path: &Path) -> Result<Self, PipelineError> {
+        let name = final_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| config_error("output path has no file name"))?;
+        let temp_path = final_path.with_file_name(format!(".{name}.oryamd.tmp"));
+        if temp_path.exists() {
+            std::fs::remove_file(&temp_path).map_err(IoError::from)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(IoError::from)?;
+        Ok(Self {
+            final_path: final_path.to_path_buf(),
+            temp_path,
+            file: Some(file),
+        })
+    }
+
+    fn file(&mut self) -> &mut std::fs::File {
+        self.file
+            .as_mut()
+            .expect("temporary output must be open before commit")
+    }
+
+    fn commit(mut self) -> Result<(), PipelineError> {
+        drop(self.file.take());
+        if self.final_path.exists() {
+            std::fs::remove_file(&self.final_path).map_err(IoError::from)?;
+        }
+        std::fs::rename(&self.temp_path, &self.final_path).map_err(IoError::from)?;
+        Ok(())
+    }
+}
+
+impl Drop for TempOutput {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.temp_path);
+    }
 }
 
 /// Installs the only tracing subscriber in the process, writing to stderr.
@@ -108,16 +265,106 @@ fn main() {
             return;
         }
     };
-    match run_command(args) {
-        Ok(()) => {}
-        Err(error) => {
-            eprintln!("oryamd: {error}");
-            std::process::exit(exit_code(&error));
-        }
-    }
+    std::process::exit(run_command(args));
 }
 
-fn run_command(args: Args) -> Result<(), PipelineError> {
+#[allow(clippy::too_many_arguments)]
+fn convert_one(
+    input: &Path,
+    target: Option<&Path>,
+    format: Format,
+    detect: DetectMode,
+    selector: Option<String>,
+    threads: usize,
+    registry: &Arc<DecoderRegistry>,
+) -> Result<(), PipelineError> {
+    let options = ConvertOptions {
+        format,
+        threads,
+        detect,
+        html_selector: selector,
+        output: match target {
+            Some(path) => OutputTarget::File(path.to_path_buf()),
+            None => OutputTarget::Stdout,
+        },
+    };
+    options.validate()?;
+
+    tracing::info!(input = %input.display(), "conversion started");
+
+    let source = ByteSource::from_path(input, BUFFER_DEFAULT_BYTES)?;
+    let decode_cfg = DecodeCfg {
+        html_selector: options.html_selector.clone(),
+        ..DecodeCfg::default()
+    };
+    let detect_cfg = DetectCfg {
+        mode: options.detect,
+    };
+    let format_registry = Arc::clone(registry);
+    let decoder_registry = Arc::clone(registry);
+    let hooks = PipelineHooks::new(
+        Box::new(move |head, path| {
+            oryamd_decoders::detect_format(format_registry.as_slice(), path, head)
+        }),
+        Box::new(move |src, file_format, cfg| {
+            let id = format_id(file_format);
+            let decoder = decoder_registry.get(id).ok_or_else(|| {
+                DecodeError::Unsupported(Unsupported::Format(format!("no decoder for '{id}'")))
+            })?;
+            decoder.decode(src, cfg)
+        }),
+        Box::new(oryamd_detect::analyze),
+    );
+
+    match target {
+        None => {
+            let stdout = std::io::stdout();
+            let mut writer = BufWriter::with_capacity(1024 * 1024, stdout.lock());
+            let result = run_pipeline(
+                source,
+                Some(input),
+                &options,
+                &decode_cfg,
+                &detect_cfg,
+                hooks,
+                &mut writer,
+            );
+            writer.flush().map_err(IoError::from)?;
+            let _ = result?;
+        }
+        Some(path) => {
+            let mut temp = TempOutput::new(path)?;
+            {
+                let mut writer = BufWriter::with_capacity(1024 * 1024, temp.file());
+                let result = run_pipeline(
+                    source,
+                    Some(input),
+                    &options,
+                    &decode_cfg,
+                    &detect_cfg,
+                    hooks,
+                    &mut writer,
+                );
+                writer.flush().map_err(IoError::from)?;
+                let _ = result?;
+            }
+            temp.commit()?;
+        }
+    }
+    Ok(())
+}
+
+fn batch_exit_code(total: usize, succeeded: usize, failures: &[i32]) -> i32 {
+    if failures.is_empty() {
+        return 0;
+    }
+    if total == 1 || succeeded == 0 {
+        return failures[0];
+    }
+    3
+}
+
+fn run_command(args: Args) -> i32 {
     let Command::Convert {
         input,
         format,
@@ -128,84 +375,64 @@ fn run_command(args: Args) -> Result<(), PipelineError> {
     } = args.command
     else {
         println!("txt\ncsv\nhtml");
-        return Ok(());
+        return 0;
     };
 
-    let options = ConvertOptions {
-        format: format.into(),
-        threads,
-        detect: detect.into(),
-        html_selector: selector,
-        output: match output {
-            Some(path) => OutputTarget::File(path),
-            None => OutputTarget::Stdout,
-        },
+    let output = match resolve_output(output, &input) {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("oryamd: {error}");
+            return 1;
+        }
     };
-    options.validate()?;
+    if let Err(error) = validate_inputs(&input) {
+        eprintln!("oryamd: {error}");
+        return 1;
+    }
+    let targets = match output_paths(&input, &output) {
+        Ok(targets) => targets,
+        Err(error) => {
+            eprintln!("oryamd: {error}");
+            return 1;
+        }
+    };
 
-    let source = ByteSource::from_path(&input, BUFFER_DEFAULT_BYTES)?;
-    let decode_cfg = DecodeCfg {
-        html_selector: options.html_selector.clone(),
-        ..DecodeCfg::default()
-    };
-    let detect_cfg = DetectCfg {
-        mode: options.detect,
-    };
+    let format: Format = format.into();
+    let detect: DetectMode = detect.into();
     let registry = Arc::new(DecoderRegistry::new());
-    let format_registry = Arc::clone(&registry);
-    let hooks = PipelineHooks::new(
-        Box::new(move |head, path| {
-            oryamd_decoders::detect_format(format_registry.as_slice(), path, head)
-        }),
-        Box::new(move |src, file_format, cfg| {
-            let id = format_id(file_format);
-            let decoder = registry.get(id).ok_or_else(|| {
-                DecodeError::Unsupported(Unsupported::Format(format!("no decoder for '{id}'")))
-            })?;
-            decoder.decode(src, cfg)
-        }),
-        Box::new(oryamd_detect::analyze),
-    );
+    let mut succeeded = 0usize;
+    let mut failures = Vec::new();
 
-    match options.output.clone() {
-        OutputTarget::Stdout => {
-            let stdout = std::io::stdout();
-            let mut writer = BufWriter::with_capacity(1024 * 1024, stdout.lock());
-            let result = run_pipeline(
-                source,
-                Some(&input),
-                &options,
-                &decode_cfg,
-                &detect_cfg,
-                hooks,
-                &mut writer,
-            );
-            writer.flush().map_err(IoError::from)?;
-            let _ = result?;
-        }
-        OutputTarget::File(path) => {
-            let file = std::fs::File::create(&path).map_err(IoError::from)?;
-            let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-            let result = run_pipeline(
-                source,
-                Some(&input),
-                &options,
-                &decode_cfg,
-                &detect_cfg,
-                hooks,
-                &mut writer,
-            );
-            writer.flush().map_err(IoError::from)?;
-            let _ = result?;
-        }
-        OutputTarget::Directory(_) => {
-            return Err(PipelineError::Config(ConfigError::Other(
-                "directory output is not supported".into(),
-            )))
+    for (path, target) in input.iter().zip(targets) {
+        let result = convert_one(
+            path,
+            target.as_deref(),
+            format.clone(),
+            detect,
+            selector.clone(),
+            threads,
+            &registry,
+        );
+        match result {
+            Ok(()) => {
+                succeeded += 1;
+                if let Some(target) = target {
+                    tracing::info!(
+                        input = %path.display(),
+                        output = %target.display(),
+                        "conversion finished"
+                    );
+                }
+            }
+            Err(error) => {
+                let code = exit_code(&error);
+                eprintln!("oryamd: {}: {}", path.display(), error);
+                failures.push(code);
+            }
         }
     }
 
-    Ok(())
+    batch_exit_code(input.len(), succeeded, &failures)
 }
 
 /// Maps an error to a CLI exit code: 0 success, 1 format/config/unsupported,
@@ -283,5 +510,44 @@ mod tests {
             ))),
             1
         );
+    }
+
+    #[test]
+    fn output_resolution_follows_input_count() {
+        let one = vec![PathBuf::from("one.txt")];
+        let two = vec![PathBuf::from("one.txt"), PathBuf::from("two.txt")];
+        assert_eq!(resolve_output(None, &one).unwrap(), ResolvedOutput::Stdout);
+        assert!(resolve_output(None, &two).is_err());
+        assert_eq!(
+            resolve_output(Some(PathBuf::from("out.md")), &one).unwrap(),
+            ResolvedOutput::File(PathBuf::from("out.md"))
+        );
+        assert!(resolve_output(Some(PathBuf::from("out.md")), &two).is_err());
+    }
+
+    #[test]
+    fn output_paths_detect_stem_collisions() {
+        let dir = PathBuf::from("out");
+        let inputs = vec![PathBuf::from("a/one.txt"), PathBuf::from("b/one.txt")];
+        let output = ResolvedOutput::Directory(dir.clone());
+        assert!(output_paths(&inputs, &output).is_err());
+        let inputs = vec![PathBuf::from("a/one.txt"), PathBuf::from("b/two.txt")];
+        assert_eq!(
+            output_paths(&inputs, &output).unwrap(),
+            vec![Some(dir.join("one.md")), Some(dir.join("two.md"))]
+        );
+    }
+
+    #[test]
+    fn batch_code_is_three_only_on_partial_success() {
+        assert_eq!(batch_exit_code(2, 2, &[]), 0);
+        assert_eq!(batch_exit_code(2, 1, &[2]), 3);
+        assert_eq!(batch_exit_code(2, 0, &[2, 1]), 2);
+        assert_eq!(batch_exit_code(1, 0, &[1]), 1);
+    }
+
+    #[test]
+    fn default_threads_is_positive() {
+        assert!(default_threads() >= 1);
     }
 }

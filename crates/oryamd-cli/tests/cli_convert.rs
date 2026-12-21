@@ -223,3 +223,265 @@ fn info_and_debug_events_are_written_to_stderr() {
         .stdout(contains("hello world"))
         .stderr(contains("format detected"));
 }
+
+fn entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn single_input_writes_to_file_or_directory() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("report.txt");
+    std::fs::write(&input, "Introduction\n\nsome body sentence.\n").expect("write input");
+
+    let file = dir.path().join("result.md");
+    binary()
+        .args([
+            "convert",
+            input.to_str().unwrap(),
+            "-o",
+            file.to_str().unwrap(),
+        ])
+        .assert()
+        .code(0)
+        .stdout("");
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read output"),
+        "# Introduction\n\nsome body sentence.\n"
+    );
+
+    let outdir = dir.path().join("out");
+    std::fs::create_dir(&outdir).expect("create dir");
+    binary()
+        .args([
+            "convert",
+            input.to_str().unwrap(),
+            "-o",
+            outdir.to_str().unwrap(),
+        ])
+        .assert()
+        .code(0)
+        .stdout("");
+    assert_eq!(entries(&outdir), vec!["report.md"]);
+    assert_eq!(
+        std::fs::read_to_string(outdir.join("report.md")).expect("read output"),
+        "# Introduction\n\nsome body sentence.\n"
+    );
+}
+
+#[test]
+fn several_inputs_are_written_into_existing_directory() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let first = dir.path().join("one.txt");
+    let second = dir.path().join("two.txt");
+    std::fs::write(&first, "first\n").expect("write");
+    std::fs::write(&second, "second\n").expect("write");
+    let outdir = dir.path().join("out");
+    std::fs::create_dir(&outdir).expect("create dir");
+
+    binary()
+        .args([
+            "convert",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            "-o",
+            outdir.to_str().unwrap(),
+        ])
+        .assert()
+        .code(0)
+        .stdout("");
+    assert_eq!(entries(&outdir), vec!["one.md", "two.md"]);
+}
+
+#[test]
+fn partial_batch_failure_returns_three_without_temp_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let good = dir.path().join("good.txt");
+    let bad = dir.path().join("bad.txt");
+    std::fs::write(&good, "good text\n").expect("write");
+    std::fs::write(&bad, b"bad\0binary\n").expect("write");
+    let outdir = dir.path().join("out");
+    std::fs::create_dir(&outdir).expect("create dir");
+
+    binary()
+        .args([
+            "convert",
+            good.to_str().unwrap(),
+            bad.to_str().unwrap(),
+            "-o",
+            outdir.to_str().unwrap(),
+        ])
+        .assert()
+        .code(3)
+        .stdout("")
+        .stderr(contains("bad.txt"));
+    assert_eq!(entries(&outdir), vec!["good.md"]);
+    assert!(
+        entries(&outdir).iter().all(|name| !name.ends_with(".tmp")),
+        "temporary files were left behind"
+    );
+}
+
+#[test]
+fn stem_collision_and_directory_input_are_config_errors() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let nested = dir.path().join("nested");
+    std::fs::create_dir(&nested).expect("create dir");
+    let first = dir.path().join("same.txt");
+    let second = nested.join("same.txt");
+    std::fs::write(&first, "a\n").expect("write");
+    std::fs::write(&second, "b\n").expect("write");
+    let outdir = dir.path().join("out");
+    std::fs::create_dir(&outdir).expect("create dir");
+
+    binary()
+        .args([
+            "convert",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            "-o",
+            outdir.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("collision"));
+    assert!(entries(&outdir).is_empty());
+
+    binary()
+        .args(["convert", outdir.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("directory inputs"));
+}
+
+#[test]
+fn invalid_output_targets_are_config_errors() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let first = dir.path().join("one.txt");
+    let second = dir.path().join("two.txt");
+    std::fs::write(&first, "a\n").expect("write");
+    std::fs::write(&second, "b\n").expect("write");
+    let file = dir.path().join("out.md");
+
+    binary()
+        .args(["convert", first.to_str().unwrap(), second.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("existing directory"));
+
+    binary()
+        .args([
+            "convert",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            "-o",
+            file.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("existing directory"));
+
+    let missing = dir.path().join("absent");
+    let mut missing_dir = missing.to_str().unwrap().to_string();
+    missing_dir.push(std::path::MAIN_SEPARATOR);
+    binary()
+        .args(["convert", first.to_str().unwrap(), "-o", &missing_dir])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("does not exist"));
+}
+
+#[test]
+fn binary_input_is_a_format_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("binary.txt");
+    std::fs::write(&input, b"a\0b\n").expect("write");
+
+    binary()
+        .args(["convert", input.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("oryamd"));
+}
+
+#[test]
+fn forced_txt_decoder_does_not_build_tables_from_csv() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("data.csv");
+    std::fs::write(&input, "a,b\nc,d\n").expect("write");
+
+    binary()
+        .args(["convert", input.to_str().unwrap(), "--format", "txt"])
+        .assert()
+        .success()
+        .stdout("a,b\nc,d\n")
+        .stdout(contains("| a | b |").not());
+
+    binary()
+        .args(["convert", input.to_str().unwrap(), "--format", "auto"])
+        .assert()
+        .success()
+        .stdout(contains("| a | b |"));
+}
+
+#[test]
+fn selector_is_rejected_for_auto_detected_non_html() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("plain.txt");
+    std::fs::write(&input, "just plain text\n").expect("write");
+
+    binary()
+        .args(["convert", input.to_str().unwrap(), "--selector", "h1"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("html selector"));
+}
+
+#[test]
+fn existing_output_file_is_overwritten_without_temp_leftovers() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("input.txt");
+    let output = dir.path().join("output.md");
+    std::fs::write(&input, "new content\n").expect("write input");
+    std::fs::write(&output, "old content\n").expect("write output");
+
+    binary()
+        .args([
+            "convert",
+            input.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+        ])
+        .assert()
+        .code(0)
+        .stdout("");
+
+    assert_eq!(
+        std::fs::read_to_string(&output).expect("read output"),
+        "# new content\n"
+    );
+    assert!(
+        entries(dir.path())
+            .iter()
+            .all(|name| !name.ends_with(".tmp")),
+        "temporary files were left behind"
+    );
+}

@@ -177,6 +177,10 @@ pub fn run_pipeline(
         Format::Html => FileFormat::Html,
     };
 
+    if options.html_selector.is_some() && format != FileFormat::Html {
+        return Err(PipelineError::Config(ConfigError::SelectorRequiresHtml));
+    }
+
     tracing::debug!(
         target: "oryamd_core::pipeline",
         format = ?format,

@@ -329,3 +329,28 @@ fn midstream_error_aborts_and_joins_workers() {
         "a worker hook survived the aborted pipeline"
     );
 }
+
+#[test]
+fn selector_is_rejected_after_auto_detection_of_non_html() {
+    let options = ConvertOptions {
+        format: Format::Auto,
+        html_selector: Some("h1".into()),
+        threads: 1,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let result = run_pipeline(
+        ByteSource::from_cursor(b"plain text\n".to_vec()),
+        None,
+        &options,
+        &DecodeCfg::default(),
+        &DetectCfg::default(),
+        PipelineHooks::new(detect_hook(), decode_hook(vec![]), analyze_hook()),
+        &mut out,
+    );
+    assert!(matches!(
+        result,
+        Err(PipelineError::Config(ConfigError::SelectorRequiresHtml))
+    ));
+    assert!(out.is_empty());
+}

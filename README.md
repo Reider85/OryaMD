@@ -21,6 +21,20 @@
 - **Ship everywhere** — one C-ABI core behind CLI (exe/msi/AppImage/pkg/Docker) and bindings for cargo, Maven/Gradle, pip, npm
 - **Priorities are quantified** — TRIZ contradiction analysis + two Pareto passes decide what gets built first: 80 % of the value from 20 % of the mechanisms
 
+## MVP usage
+
+```bash
+oryamd convert report.txt                          # Markdown on stdout
+oryamd convert report.csv -o report.md             # single output file
+oryamd convert a.txt b.html -o ./out/              # <stem>.md per input
+oryamd convert report.html --selector h1 --threads 1 --detect auto
+oryamd formats
+```
+
+Supported inputs: `txt`, `csv`, `html`. `--threads` defaults to the available
+parallelism, `--format` and `--detect` default to `auto`. Diagnostics go to
+stderr, Markdown goes to stdout or the output file.
+
 ## Planned usage
 
 ```bash
