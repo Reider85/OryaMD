@@ -62,6 +62,22 @@ struct Args {
     command: Command,
 }
 
+const FORMATS: [(&str, &str, &str); 3] = [
+    (
+        "txt",
+        ".txt",
+        "Plain text; structure detected by heuristics",
+    ),
+    ("csv", ".csv", "Delimited values (comma, semicolon, tab)"),
+    ("html", ".html .htm", "HTML documents"),
+];
+
+fn print_formats() {
+    for (id, extensions, description) in FORMATS {
+        println!("{id:<4} {extensions:<11} {description}");
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     Convert {
@@ -374,7 +390,7 @@ fn run_command(args: Args) -> i32 {
         threads,
     } = args.command
     else {
-        println!("txt\ncsv\nhtml");
+        print_formats();
         return 0;
     };
 
@@ -549,5 +565,11 @@ mod tests {
     #[test]
     fn default_threads_is_positive() {
         assert!(default_threads() >= 1);
+    }
+
+    #[test]
+    fn format_table_matches_decoder_registry() {
+        let ids: Vec<&str> = FORMATS.map(|(id, _, _)| id).into();
+        assert_eq!(ids, DecoderRegistry::new().ids().collect::<Vec<_>>());
     }
 }

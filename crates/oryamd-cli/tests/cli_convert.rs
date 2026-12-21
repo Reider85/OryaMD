@@ -8,15 +8,39 @@ fn binary() -> Command {
     Command::new(assert_cmd::cargo_bin!("oryamd"))
 }
 
+const EXPECTED_FORMATS: &str = concat!(
+    "txt  .txt        Plain text; structure detected by heuristics\n",
+    "csv  .csv        Delimited values (comma, semicolon, tab)\n",
+    "html .html .htm  HTML documents\n",
+);
+
 #[test]
-fn formats_lists_supported_formats() {
-    binary()
+fn formats_lists_supported_formats_in_stable_order() {
+    let output = binary().arg("formats").assert().success();
+    let stdout = std::str::from_utf8(&output.get_output().stdout).expect("utf-8 stdout");
+    assert_eq!(stdout, EXPECTED_FORMATS);
+    assert!(stdout.contains("txt") && stdout.contains("csv") && stdout.contains("html"));
+    assert!(stdout.contains(".txt") && stdout.contains(".csv"));
+    assert!(stdout.contains(".html") && stdout.contains(".htm"));
+    assert!(
+        output.get_output().stderr.is_empty(),
+        "logs leaked into stderr"
+    );
+}
+
+#[test]
+fn formats_output_is_independent_of_log_level() {
+    let first = binary().arg("formats").assert().success();
+    let second = binary()
         .arg("formats")
+        .env("ORYAMD_LOG", "debug")
         .assert()
-        .success()
-        .stdout(contains("txt"))
-        .stdout(contains("csv"))
-        .stdout(contains("html"));
+        .success();
+    assert_eq!(first.get_output().stdout, second.get_output().stdout);
+    assert_eq!(
+        std::str::from_utf8(&first.get_output().stdout).expect("utf-8 stdout"),
+        EXPECTED_FORMATS
+    );
 }
 
 #[test]
