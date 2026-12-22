@@ -11,6 +11,10 @@ repository.workspace = true
 name = "oryamd"
 path = "src/main.rs"
 
+[[bench]]
+name = "throughput"
+harness = false
+
 [dependencies]
 oryamd-core.workspace = true
 oryamd-decoders.workspace = true
@@ -22,6 +26,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+criterion.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
 tempfile.workspace = true

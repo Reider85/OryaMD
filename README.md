@@ -44,6 +44,23 @@ oryamd convert api.json --nested=child-table
 oryamd detect scan.pdf --explain
 ```
 
+## Development checks
+
+Synthetic throughput benchmarks (txt/csv/html at 1/16/64 MiB) are manual or scheduled:
+
+```bash
+cargo bench -p oryamd-cli
+```
+
+The 1 GiB streaming/memory test is ignored by default. It creates temporary txt/csv
+files, measures peak heap allocation during conversion (limit: 64 MiB) and prints
+throughput:
+
+```bash
+cargo test --release -p oryamd-cli --test large_file -- --ignored --nocapture
+ORYAMD_LARGE_FILE_BYTES=67108864 cargo test --release -p oryamd-cli --test large_file -- --ignored --nocapture
+```
+
 > **Design stage.** The architecture spec, roadmap, backlog and ADRs are ready; implementation starts at the MVP milestone — see [ROADMAP](analytics/ROADMAP.md).
 
 ## Learn more
