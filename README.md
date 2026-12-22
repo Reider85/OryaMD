@@ -61,6 +61,42 @@ cargo test --release -p oryamd-cli --test large_file -- --ignored --nocapture
 ORYAMD_LARGE_FILE_BYTES=67108864 cargo test --release -p oryamd-cli --test large_file -- --ignored --nocapture
 ```
 
+## Release artifacts (MVP)
+
+Pushing a `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml)
+only after the full [`ci.yml`](.github/workflows/ci.yml) gate (format, clippy, docs,
+tests, corpus, coverage) passes. The workflow attaches three archives to the GitHub
+Release and publishes `oryamd-core` to crates.io — the CLI and experimental crates are
+not published:
+
+| Platform | Archive |
+|----------|---------|
+| Windows x64 (MSVC) | `oryamd-x86_64-pc-windows-msvc.zip` |
+| Linux x64 (GNU) | `oryamd-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS universal2 (x86_64 + aarch64) | `oryamd-universal2-apple-darwin.tar.gz` |
+
+crates.io publishing requires the `CARGO_REGISTRY_TOKEN` repository secret and never
+runs on pull requests. Archive names follow cargo-dist conventions; the workflow is
+hand-written because cargo-dist does not build `universal2-apple-darwin` archives yet
+(axodotdev/cargo-dist#77).
+
+Local equivalents (nothing is published):
+
+```bash
+cargo build --release --locked -p oryamd-cli --target x86_64-pc-windows-msvc
+cargo build --release --locked -p oryamd-cli --target x86_64-unknown-linux-gnu
+tar -czf oryamd-x86_64-unknown-linux-gnu.tar.gz -C target/x86_64-unknown-linux-gnu/release oryamd
+cargo build --release --locked -p oryamd-cli --target x86_64-apple-darwin
+cargo build --release --locked -p oryamd-cli --target aarch64-apple-darwin
+lipo -create target/x86_64-apple-darwin/release/oryamd \
+  target/aarch64-apple-darwin/release/oryamd \
+  -output target/universal2-apple-darwin/release/oryamd
+cargo package -p oryamd-core --locked
+```
+
+The workflow runs `cargo publish -p oryamd-core --locked` with `CARGO_REGISTRY_TOKEN`;
+do not run it locally unless intentionally releasing.
+
 > **Design stage.** The architecture spec, roadmap, backlog and ADRs are ready; implementation starts at the MVP milestone — see [ROADMAP](analytics/ROADMAP.md).
 
 ## Learn more
