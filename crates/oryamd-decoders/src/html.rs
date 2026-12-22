@@ -32,6 +32,12 @@ const HTML_READ_CHUNK_BYTES: usize = 32 * 1024;
 /// images and tables; tables are emitted as bounded chunks with a single
 /// monotonically increasing `table_id`. An optional simple CSS selector
 /// restricts the output to matching subtrees.
+///
+/// A `<pre>` element produces a `CodeBlock` whose text contains all descendant
+/// text verbatim (nested `code`, `b`, `span` and unknown tags do not split it).
+/// The language is taken from `class="language-..."` on `<pre>` or a nested
+/// `<code>`; the nested `<code>` takes precedence over `<pre>`. `<code>` outside
+/// `<pre>` produces a `Span::Code` that preserves internal whitespace.
 pub struct HtmlDecoder;
 
 impl HtmlDecoder {
@@ -485,6 +491,40 @@ impl ParserState {
                 kind: FrameKind::Opaque,
             });
             return TokenSinkResult::Continue;
+        }
+
+        if self.in_pre_code() {
+            // Descendants of `<pre>` are opaque text containers: no span/block
+            // frame is pushed above `FrameKind::Code`, so `push_text` always
+            // routes their text into the code block without collapsing it.
+            if name == "code" {
+                if let Some(lang) = language_from_class(attrs) {
+                    if let Some(frame) = self
+                        .stack
+                        .iter_mut()
+                        .rev()
+                        .find(|frame| matches!(frame.kind, FrameKind::Code { .. }))
+                    {
+                        if let FrameKind::Code { lang: slot, .. } = &mut frame.kind {
+                            *slot = Some(lang);
+                        }
+                    }
+                }
+            }
+            match name {
+                "br" => self.push_text("\n", true),
+                "hr" | "img" => {}
+                _ => self.push(name, FrameKind::Opaque),
+            }
+            if self_closing && !matches!(name, "br" | "hr" | "img") {
+                self.end(name);
+            }
+            return match name {
+                "script" => TokenSinkResult::RawData(RawKind::ScriptData),
+                "style" => TokenSinkResult::RawData(RawKind::Rawtext),
+                "title" | "textarea" => TokenSinkResult::RawData(RawKind::Rcdata),
+                _ => TokenSinkResult::Continue,
+            };
         }
 
         if is_block_tag(name) {
@@ -1011,6 +1051,12 @@ impl ParserState {
         });
     }
 
+    fn in_pre_code(&self) -> bool {
+        self.stack
+            .iter()
+            .any(|frame| matches!(frame.kind, FrameKind::Code { .. }))
+    }
+
     fn list_depth(&self) -> usize {
         self.stack
             .iter()
@@ -1082,10 +1128,16 @@ impl ParserState {
             return;
         }
         let preserve = raw
-            || self
-                .stack
-                .iter()
-                .any(|frame| matches!(frame.kind, FrameKind::Code { .. }));
+            || self.stack.iter().any(|frame| {
+                matches!(frame.kind, FrameKind::Code { .. })
+                    || matches!(
+                        frame.kind,
+                        FrameKind::Inline {
+                            kind: InlineKind::Code,
+                            ..
+                        }
+                    )
+            });
         let normalized = if preserve {
             normalize_newlines(text)
         } else {
@@ -1095,6 +1147,8 @@ impl ParserState {
             return;
         }
 
+        // Descendants of `<pre>` never push a `has_spans()` frame, so any
+        // `FrameKind::Code` found here sits above every spans sink and wins.
         let code_index = self
             .stack
             .iter()
@@ -1752,6 +1806,106 @@ mod tests {
         let output = rendered("<pre>```\ntext\n</pre>");
         assert!(output.starts_with("````\n"));
         assert!(output.contains("```\ntext"));
+    }
+
+    #[test]
+    fn pre_with_nested_code_uses_inner_language_and_emits_code_block() {
+        let html =
+            "<pre><code class=\"language-rust\">fn main() {\n    let x = 1;\n}\n</code></pre>\
+                    <p>After code.</p>";
+        let events = decode_html(html);
+        let emitted = blocks(&events);
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(
+            emitted[0].kind,
+            BlockKind::CodeBlock {
+                lang: Some("rust".into()),
+                text: "fn main() {\n    let x = 1;\n}\n".into(),
+            }
+        );
+        assert_eq!(emitted[0].source, SourceKind::Native);
+        let output = rendered(html);
+        assert!(
+            output.starts_with("```rust\nfn main() {\n    let x = 1;\n}\n```\n"),
+            "unexpected output: {output:?}"
+        );
+        assert!(
+            output.ends_with("After code.\n"),
+            "unexpected output: {output:?}"
+        );
+
+        let events = decode_html(
+            "<pre class=\"language-python\"><code class=\"language-rust\">x</code></pre>",
+        );
+        assert_eq!(
+            blocks(&events)[0].kind,
+            BlockKind::CodeBlock {
+                lang: Some("rust".into()),
+                text: "x".into(),
+            }
+        );
+        let events = decode_html("<pre class=\"language-python\"><code>x</code></pre>");
+        assert_eq!(
+            blocks(&events)[0].kind,
+            BlockKind::CodeBlock {
+                lang: Some("python".into()),
+                text: "x".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn pre_nested_markup_keeps_all_text_in_single_code_block() {
+        for (html, expected) in [
+            (
+                "<pre>a <b>b</b> <span>c</span> <custom>d</custom></pre>",
+                "a b c d",
+            ),
+            ("<pre>a <code>b</code> <i>c</i></pre>", "a b c"),
+            ("<pre>a<br>b</pre>", "a\nb"),
+            ("<pre>a <script>x < y</script> b</pre>", "a x < y b"),
+        ] {
+            let events = decode_html(html);
+            let blocks = blocks(&events);
+            assert_eq!(blocks.len(), 1, "unexpected split for {html:?}: {blocks:?}");
+            assert_eq!(
+                blocks[0].kind,
+                BlockKind::CodeBlock {
+                    lang: None,
+                    text: expected.into(),
+                },
+                "lost or split text for {html:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_code_preserves_spaces_tabs_and_newlines() {
+        let events = decode_html("<p><code>a  b\tc\nd</code></p>");
+        assert_eq!(
+            paragraph_spans(&events),
+            vec![Span::Code("a  b\tc\nd".into())]
+        );
+        let output = rendered("<p><code>a  b\tc\nd</code></p>");
+        assert!(
+            output.contains("`a  b\tc\nd`"),
+            "unexpected output: {output:?}"
+        );
+
+        let events = decode_html("<p><code>a  b\r\nc\rd</code></p>");
+        assert_eq!(
+            paragraph_spans(&events),
+            vec![Span::Code("a  b\nc\nd".into())]
+        );
+    }
+
+    #[test]
+    fn empty_pre_emits_no_code_block() {
+        assert!(decode_html("<pre></pre>").is_empty());
+        let events = decode_html("<pre></pre><p>after</p>");
+        let blocks = blocks(&events);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(paragraph_spans(&events), vec![Span::Text("after".into())]);
     }
 
     #[test]

@@ -1,7 +1,8 @@
-`fn main() {
+```rust
+fn main() {
     let x = 1;
 }
-`
+```
 
 ````
 some ```fences``` here
