@@ -4,7 +4,7 @@
 //! full DOM is built. Tokens are folded into IR blocks and bounded
 //! [`TableChunk`] events as soon as their element closes.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read};
 
 use html5ever::tendril::StrTendril;
@@ -38,6 +38,21 @@ const HTML_READ_CHUNK_BYTES: usize = 32 * 1024;
 /// The language is taken from `class="language-..."` on `<pre>` or a nested
 /// `<code>`; the nested `<code>` takes precedence over `<pre>`. `<code>` outside
 /// `<pre>` produces a `Span::Code` that preserves internal whitespace.
+///
+/// Tables follow the GFM-compatible header policy: the first `<tr>` is always
+/// the header, regardless of `<thead>` or `<th>`. The canonical column width is
+/// the effective `colspan` sum of that first row; `align` is repeated with the
+/// same width in every chunk. Extra cells in later rows are folded into the
+/// last column separated by a space (with a WARN), never dropping characters.
+/// Each cell occupies exactly one column of [`TableChunk`]: a cell with one
+/// inline span keeps that span (including `Bold`/`Italic`/`Code`/`Link`), while
+/// a cell with several inline spans is flattened into `Span::Text` with its
+/// text preserved. `colspan`/`rowspan` are expanded into empty placeholder
+/// cells (a `rowspan` value is not duplicated in following rows) and recorded
+/// in `annotations["merged_cells"]` as `{row, col, rowspan, colspan}` with an
+/// effective zero-based `col` (row `0` is the header). Both `table_chunk_rows`
+/// and `table_chunk_bytes` bound only the current chunk, with a single-row
+/// lookahead for a correct `is_last`.
 pub struct HtmlDecoder;
 
 impl HtmlDecoder {
@@ -250,7 +265,6 @@ enum FrameKind {
     },
     Row {
         cells: Vec<RowCell>,
-        in_thead: bool,
     },
     Table,
     Skip,
@@ -293,12 +307,12 @@ struct TableState {
     rows: Vec<Vec<Span>>,
     pending: Option<Vec<Span>>,
     merged: Vec<AnnotationValue>,
+    rowspans: BTreeMap<usize, usize>,
     next_row: i64,
     bytes: usize,
     emitted_any: bool,
     row_limit: usize,
     byte_limit: usize,
-    in_thead: bool,
 }
 
 impl TableState {
@@ -310,18 +324,18 @@ impl TableState {
             rows: Vec::new(),
             pending: None,
             merged: Vec::new(),
-            next_row: 1,
+            rowspans: BTreeMap::new(),
+            next_row: 0,
             bytes: 0,
             emitted_any: false,
             row_limit: row_limit.max(1),
             byte_limit: byte_limit.max(1),
-            in_thead: false,
         }
     }
 
-    fn record_merged(&mut self, row: i64, col: usize, rowspan: usize, colspan: usize) {
+    fn record_merged(&mut self, row: i64, col: usize, rowspan: usize, colspan: usize) -> bool {
         if self.merged.len() >= MAX_MERGED_CELLS {
-            return;
+            return false;
         }
         self.merged.push(AnnotationValue::List(vec![
             AnnotationValue::Int(row),
@@ -329,10 +343,12 @@ impl TableState {
             AnnotationValue::Int(rowspan as i64),
             AnnotationValue::Int(colspan as i64),
         ]));
+        true
     }
 
     fn add_row(&mut self, row: Vec<Span>) -> bool {
         if let Some(pending) = self.pending.take() {
+            self.bytes += row_bytes(&pending);
             self.rows.push(pending);
         }
         let candidate = self.bytes + row_bytes(&row);
@@ -354,6 +370,7 @@ struct Warnings {
     parse_errors: usize,
     unmatched_end: usize,
     merged_overflow: usize,
+    table_overflow: usize,
 }
 
 impl Warnings {
@@ -389,6 +406,14 @@ impl Warnings {
                 "too many merged cells; extra entries were dropped"
             );
             self.merged_overflow = 0;
+        }
+        if self.table_overflow > 0 {
+            tracing::warn!(
+                target: "oryamd_decoders::html",
+                count = self.table_overflow,
+                "HTML table rows exceeded header width; extra cells were folded into the last column"
+            );
+            self.table_overflow = 0;
         }
     }
 }
@@ -689,21 +714,11 @@ impl ParserState {
                 pushed = true;
             }
             "thead" => {
-                if let Some(table) = &mut self.table {
-                    table.in_thead = true;
-                }
                 self.push(name, FrameKind::Opaque);
                 pushed = true;
             }
             "tr" => {
-                let in_thead = self.table.as_ref().is_some_and(|table| table.in_thead);
-                self.push(
-                    name,
-                    FrameKind::Row {
-                        cells: Vec::new(),
-                        in_thead,
-                    },
-                );
+                self.push(name, FrameKind::Row { cells: Vec::new() });
                 pushed = true;
             }
             "th" | "td" => {
@@ -776,7 +791,7 @@ impl ParserState {
     }
 
     fn close_top(&mut self) {
-        let Some(Frame { name, kind }) = self.stack.pop() else {
+        let Some(Frame { kind, .. }) = self.stack.pop() else {
             return;
         };
         match kind {
@@ -919,83 +934,118 @@ impl ParserState {
                     }
                 }
             }
-            FrameKind::Row { cells, in_thead } => self.finish_row(cells, in_thead),
+            FrameKind::Row { cells } => self.finish_row(cells),
             FrameKind::Table => self.finish_table(),
-            FrameKind::Skip => {}
-            FrameKind::Opaque => {
-                if name == "thead" {
-                    if let Some(table) = &mut self.table {
-                        table.in_thead = false;
-                    }
-                }
-            }
+            FrameKind::Skip | FrameKind::Opaque => {}
         }
     }
 
-    fn finish_row(&mut self, cells: Vec<RowCell>, in_thead: bool) {
-        let Some(table) = self.table.as_mut() else {
+    fn finish_row(&mut self, cells: Vec<RowCell>) {
+        let Some(mut table) = self.table.take() else {
             return;
         };
-        let header_phase = table.header.is_empty();
-        let mut spans = Vec::new();
-        let mut aligns = Vec::new();
-        let mut overflow = false;
-        for (index, cell) in cells.into_iter().enumerate() {
-            if cell.colspan > 1 || cell.rowspan > 1 {
-                if table.merged.len() < MAX_MERGED_CELLS {
-                    let row = if header_phase { 0 } else { table.next_row };
-                    table.record_merged(row, index, cell.rowspan, cell.colspan);
-                } else {
-                    overflow = true;
+        let row = table.next_row;
+        if table.header.is_empty() {
+            // First `<tr>` is the header, and its effective colspan sum defines
+            // the canonical width shared by every chunk of this table.
+            let mut width = 0usize;
+            for cell in &cells {
+                width = width.saturating_add(cell.colspan);
+                if width > MAX_COLUMNS {
+                    self.fatal = Some(DecodeError::Format(FormatError::TableLimit(format!(
+                        "HTML table has {width} columns, limit is {MAX_COLUMNS}"
+                    ))));
+                    self.table = Some(table);
+                    return;
                 }
             }
-            if header_phase {
-                aligns.push(cell.align);
-            }
-            spans.extend(cell.spans);
-        }
-        if overflow {
-            self.warnings.merged_overflow += 1;
-        }
-
-        if header_phase {
-            if spans.is_empty() {
+            if width == 0 {
+                self.table = Some(table);
                 return;
             }
-            if spans.len() > MAX_COLUMNS {
-                self.fatal = Some(DecodeError::Format(FormatError::TableLimit(format!(
-                    "HTML table has {} columns, limit is {}",
-                    spans.len(),
-                    MAX_COLUMNS
-                ))));
-                return;
+            let mut header = vec![Span::Text(String::new()); width];
+            let mut align = vec![Align::None; width];
+            let mut col = 0usize;
+            for cell in cells {
+                if (cell.colspan > 1 || cell.rowspan > 1)
+                    && !table.record_merged(row, col, cell.rowspan, cell.colspan)
+                {
+                    self.warnings.merged_overflow += 1;
+                }
+                header[col] = cell_span(cell.spans);
+                for offset in 0..cell.colspan {
+                    align[col + offset] = cell.align.clone();
+                    if cell.rowspan > 1 {
+                        table.rowspans.insert(col + offset, cell.rowspan - 1);
+                    }
+                }
+                col += cell.colspan;
             }
-            aligns.resize(spans.len(), Align::None);
-            let table = self.table.as_mut().expect("table is active");
-            table.header = spans;
-            table.align = aligns;
-            table.next_row = 1;
-            let _ = in_thead;
+            table.header = header;
+            table.align = align;
+            table.next_row = row + 1;
+            self.table = Some(table);
             return;
         }
 
-        let width = self.table.as_ref().expect("table is active").header.len();
-        if spans.len() > width && width > 0 {
-            let extra = spans
-                .split_off(width - 1)
-                .iter()
-                .map(|span| span_text(std::slice::from_ref(span)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !extra.is_empty() {
-                if let Some(Span::Text(last)) = spans.last_mut() {
-                    last.push_str(&extra);
+        let width = table.header.len();
+        let mut slots: Vec<Vec<Span>> = vec![Vec::new(); width];
+        let mut occupied = vec![false; width];
+        // Columns still covered by a previous row's `rowspan` stay empty here.
+        let active_cols: Vec<usize> = table.rowspans.keys().copied().collect();
+        for col in active_cols {
+            if col >= width {
+                table.rowspans.remove(&col);
+                continue;
+            }
+            let done = if let Some(remaining) = table.rowspans.get_mut(&col) {
+                *remaining -= 1;
+                *remaining == 0
+            } else {
+                true
+            };
+            if done {
+                table.rowspans.remove(&col);
+            }
+            occupied[col] = true;
+        }
+
+        let mut col = 0usize;
+        for cell in cells {
+            while col < width && occupied[col] {
+                col += 1;
+            }
+            if col >= width {
+                let extra = span_text(&cell.spans);
+                if !extra.is_empty() {
+                    self.warnings.table_overflow += 1;
+                    let last = slots.last_mut().expect("width > 0");
+                    append_text(last, " ".to_owned());
+                    append_text(last, extra);
+                }
+                continue;
+            }
+            let start = col;
+            let colspan = cell.colspan.min(width - start);
+            if (cell.colspan > 1 || cell.rowspan > 1)
+                && !table.record_merged(row, start, cell.rowspan, colspan)
+            {
+                self.warnings.merged_overflow += 1;
+            }
+            slots[start] = vec![cell_span(cell.spans)];
+            for offset in 0..colspan {
+                occupied[start + offset] = true;
+                if cell.rowspan > 1 {
+                    table.rowspans.insert(start + offset, cell.rowspan - 1);
                 }
             }
+            col = start + colspan;
         }
-        spans.resize(width, Span::Text(String::new()));
-        let table = self.table.as_mut().expect("table is active");
-        let flush = table.add_row(spans);
+
+        let normalized = slots.into_iter().map(cell_span).collect();
+        table.next_row = row + 1;
+        let flush = table.add_row(normalized);
+        self.table = Some(table);
         if flush {
             self.emit_chunk(false);
         }
@@ -1006,6 +1056,7 @@ impl ParserState {
             return;
         };
         if let Some(pending) = table.pending.take() {
+            table.bytes += row_bytes(&pending);
             table.rows.push(pending);
         }
         if table.header.is_empty() {
@@ -1022,6 +1073,7 @@ impl ParserState {
         };
         let is_first = !table.emitted_any;
         table.emitted_any = true;
+        table.bytes = 0;
         let chunk = TableChunk {
             table_id: table.id,
             source: SourceKind::Native,
@@ -1036,7 +1088,7 @@ impl ParserState {
                 let mut annotations = Annotations::new();
                 annotations.insert(
                     ANNOTATION_MERGED_CELLS.to_owned(),
-                    AnnotationValue::List(table.merged.clone()),
+                    AnnotationValue::List(std::mem::take(&mut table.merged)),
                 );
                 annotations
             },
@@ -1549,17 +1601,30 @@ fn spans_bytes(spans: &[Span]) -> usize {
         .sum()
 }
 
+/// Collapses the spans of one HTML cell into the single `Span` required by
+/// `TableChunk`. A lone inline span keeps its markup; several inline spans are
+/// flattened into plain text so that no cell can split into extra columns and
+/// no character is lost.
+fn cell_span(spans: Vec<Span>) -> Span {
+    let mut spans = trim_spans(spans);
+    match spans.len() {
+        0 => Span::Text(String::new()),
+        1 => spans.pop().expect("one span"),
+        _ => Span::Text(span_text(&spans)),
+    }
+}
+
 fn row_bytes(row: &[Span]) -> usize {
-    spans_bytes(row)
+    span_text(row).len()
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::{self, Read, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use oryamd_core::{render, BlockKind, EncodingChoice, IrStream};
+    use oryamd_core::{render, BlockKind, EncodingChoice, IrStream, TableChunkValidator};
     use proptest::prelude::*;
     use tempfile::NamedTempFile;
 
@@ -1612,6 +1677,72 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Runs the tokenizer on the current thread so a thread-local tracing
+    /// subscriber can observe aggregated warnings.
+    fn decode_html_sync(html: &str) -> Vec<IrEvent> {
+        let cfg = DecodeCfg::default();
+        let state = ParserState::new(None, cfg.table_chunk_rows, cfg.table_chunk_bytes);
+        let sink = HtmlSink {
+            state: std::cell::RefCell::new(state),
+        };
+        let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+        let queue = BufferQueue::default();
+        queue.push_back(StrTendril::from_slice(html));
+        let _ = tokenizer.feed(&queue);
+        tokenizer.end();
+        let events = std::mem::take(&mut tokenizer.sink.state.borrow_mut().events)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("sync decode");
+        events
+    }
+
+    struct WarnCounter(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for WarnCounter {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn assert_chunk_protocol(events: &[IrEvent], expected_rows: usize, expected_width: usize) {
+        let mut validator = TableChunkValidator::new();
+        let mut rows = 0;
+        let mut first = 0;
+        let mut last = 0;
+        for event in events {
+            validator.validate(event).expect("valid chunk protocol");
+            if let IrEvent::TableChunk(chunk) = event {
+                first += usize::from(chunk.is_first);
+                last += usize::from(chunk.is_last);
+                assert_eq!(chunk.header.len(), expected_width);
+                assert_eq!(chunk.align.len(), expected_width);
+                for row in &chunk.rows {
+                    assert_eq!(row.len(), expected_width);
+                }
+                rows += chunk.rows.len();
+            }
+        }
+        validator.finish().expect("closed table");
+        assert_eq!(first, 1);
+        assert_eq!(last, 1);
+        assert_eq!(rows, expected_rows);
     }
 
     fn is_subsequence(needle: &str, haystack: &str) -> bool {
@@ -2001,6 +2132,184 @@ mod tests {
         assert_eq!(ids.last(), Some(&1));
         assert!(chunks.iter().filter(|chunk| chunk.is_first).count() == 2);
         assert!(chunks.iter().filter(|chunk| chunk.is_last).count() == 2);
+    }
+
+    #[test]
+    fn table_cell_inline_markup_stays_one_column() {
+        let html = "<table><tr><th>A</th><th>B</th></tr>\
+                    <tr><td>foo <b>bar</b></td><td>baz</td></tr>\
+                    <tr><td><b>bold</b></td><td><a href=\"u\">link</a></td></tr></table>";
+        let events = decode_html(html);
+        let chunks = chunks(&events);
+        assert_eq!(chunks.len(), 1);
+        let chunk = chunks[0];
+        assert_eq!(chunk.header.len(), 2);
+        assert_eq!(chunk.rows.len(), 2);
+        assert_eq!(
+            chunk.rows[0],
+            vec![Span::Text("foo bar".into()), Span::Text("baz".into())]
+        );
+        assert_eq!(
+            chunk.rows[1],
+            vec![
+                Span::Bold(vec![Span::Text("bold".into())]),
+                Span::Link {
+                    href: "u".into(),
+                    spans: vec![Span::Text("link".into())],
+                }
+            ]
+        );
+        chunk.validate().expect("valid chunk");
+        assert_eq!(
+            render_events(events),
+            "| A | B |\n| --- | --- |\n| foo bar | baz |\n| **bold** | [link](u) |\n"
+        );
+    }
+
+    #[test]
+    fn header_colspan_defines_canonical_width_and_align() {
+        let html = "<table><tr><th colspan=\"2\" align=\"center\">AB</th><th>C</th></tr>\
+                    <tr><td>1</td><td>2</td><td>3</td></tr></table>";
+        let events = decode_html(html);
+        let chunk = chunks(&events)[0];
+        assert_eq!(
+            chunk.header,
+            vec![
+                Span::Text("AB".into()),
+                Span::Text(String::new()),
+                Span::Text("C".into())
+            ]
+        );
+        assert_eq!(chunk.align, [Align::Center, Align::Center, Align::None]);
+        assert_eq!(
+            chunk.annotations.get(ANNOTATION_MERGED_CELLS),
+            Some(&AnnotationValue::List(vec![AnnotationValue::List(vec![
+                AnnotationValue::Int(0),
+                AnnotationValue::Int(0),
+                AnnotationValue::Int(1),
+                AnnotationValue::Int(2),
+            ])]))
+        );
+        assert_eq!(
+            render_events(events),
+            "| AB |  | C |\n| :---: | :---: | --- |\n| 1 | 2 | 3 |\n"
+        );
+    }
+
+    #[test]
+    fn colspan_and_rowspan_use_effective_columns_and_do_not_duplicate() {
+        let html = "<table><tr><th>A</th><th>B</th><th>C</th></tr>\
+                    <tr><td colspan=\"2\">x <i>y</i></td><td>z</td></tr>\
+                    <tr><td rowspan=\"2\">keep</td><td>b1</td><td>c1</td></tr>\
+                    <tr><td>b2</td><td>c2</td></tr></table>";
+        let events = decode_html(html);
+        let chunk = chunks(&events)[0];
+        assert_eq!(chunk.rows.len(), 3);
+        assert_eq!(span_text(&chunk.header), "ABC");
+        assert_eq!(span_text(&chunk.rows[0]), "x yz");
+        assert_eq!(span_text(&chunk.rows[1]), "keepb1c1");
+        assert_eq!(span_text(&chunk.rows[2]), "b2c2");
+        assert_eq!(
+            chunk.annotations.get(ANNOTATION_MERGED_CELLS),
+            Some(&AnnotationValue::List(vec![
+                AnnotationValue::List(vec![
+                    AnnotationValue::Int(1),
+                    AnnotationValue::Int(0),
+                    AnnotationValue::Int(1),
+                    AnnotationValue::Int(2),
+                ]),
+                AnnotationValue::List(vec![
+                    AnnotationValue::Int(2),
+                    AnnotationValue::Int(0),
+                    AnnotationValue::Int(2),
+                    AnnotationValue::Int(1),
+                ]),
+            ]))
+        );
+        chunk.validate().expect("valid chunk");
+        let output = render_events(events);
+        assert_eq!(
+            output,
+            "| A | B | C |\n| --- | --- | --- |\n\
+             | x y |  | z |\n| keep | b1 | c1 |\n|  | b2 | c2 |\n"
+        );
+        assert!(is_subsequence("xyzkeepb1c1b2c2", &output));
+    }
+
+    #[test]
+    fn overlong_row_folds_extra_cells_into_last_column_with_warn() {
+        let html = "<table><tr><th>A</th><th>B</th></tr>\
+                    <tr><td>p</td><td>q</td><td>r</td><td>s</td></tr></table>";
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = WarnCounter(Arc::clone(&warnings));
+        let events = tracing::subscriber::with_default(subscriber, || decode_html_sync(html));
+        let chunk = chunks(&events)[0];
+        assert_eq!(chunk.rows.len(), 1);
+        assert_eq!(
+            chunk.rows[0],
+            vec![Span::Text("p".into()), Span::Text("q r s".into())]
+        );
+        chunk.validate().expect("valid chunk");
+        let output = render_events(events);
+        assert_eq!(output, "| A | B |\n| --- | --- |\n| p | q r s |\n");
+        assert!(is_subsequence("pqrs", &output));
+        assert!(warnings.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn header_policy_first_tr_wins_regardless_of_thead_or_th() {
+        for html in [
+            "<table><thead><tr><th>H1</th><th>H2</th></tr></thead>\
+             <tbody><tr><td>a</td><td>b</td></tr></tbody></table>",
+            "<table><tr><td>H1</td><td>H2</td></tr><tr><td>a</td><td>b</td></tr></table>",
+            "<table><tr><th>H1</th><th>H2</th></tr><tr><td>a</td><td>b</td></tr></table>",
+        ] {
+            let events = decode_html(html);
+            let chunk = chunks(&events)[0];
+            assert_eq!(span_text(&chunk.header), "H1H2");
+            assert_eq!(chunk.align, [Align::None, Align::None]);
+            assert_eq!(chunk.rows.len(), 1);
+            assert_eq!(chunk.rows[0].len(), 2);
+            chunk.validate().expect("valid chunk");
+            assert_eq!(
+                render_events(events),
+                "| H1 | H2 |\n| --- | --- |\n| a | b |\n"
+            );
+        }
+    }
+
+    #[test]
+    fn row_and_byte_limits_apply_only_to_the_current_chunk() {
+        let html = "<table><tr><th>h1</th><th>h2</th></tr>\
+                    <tr><td>a1</td><td>b1</td></tr><tr><td>a2</td><td>b2</td></tr>\
+                    <tr><td>a3</td><td>b3</td></tr><tr><td>a4</td><td>b4</td></tr>\
+                    <tr><td>a5</td><td>b5</td></tr><tr><td>a6</td><td>b6</td></tr>\
+                    <tr><td>a7</td><td>b7</td></tr></table>";
+        let by_rows = DecodeCfg {
+            table_chunk_rows: 2,
+            ..DecodeCfg::default()
+        };
+        let events = decode_html_with(html, &by_rows).expect("decode");
+        assert_eq!(chunks(&events).len(), 4);
+        for chunk in chunks(&events) {
+            assert!(chunk.rows.len() <= 2);
+        }
+        assert_eq!(render_events(events.clone()), rendered(html));
+        assert_chunk_protocol(&events, 7, 2);
+
+        let by_bytes = DecodeCfg {
+            table_chunk_bytes: 4,
+            ..DecodeCfg::default()
+        };
+        let events = decode_html_with(html, &by_bytes).expect("decode");
+        assert!(chunks(&events).len() >= 3);
+        for chunk in chunks(&events) {
+            for row in &chunk.rows {
+                assert!(row_bytes(row) <= 4);
+            }
+        }
+        assert_eq!(render_events(events.clone()), rendered(html));
+        assert_chunk_protocol(&events, 7, 2);
     }
 
     #[test]
