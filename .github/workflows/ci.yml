@@ -72,8 +72,8 @@ jobs:
         run: ./target/${{ matrix.target }}/debug/oryamd formats
 
   macos-universal2:
-    name: Test and universal2 build (macos-latest)
-    runs-on: macos-latest
+    name: Test and universal2 build (macos-15-intel)
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
