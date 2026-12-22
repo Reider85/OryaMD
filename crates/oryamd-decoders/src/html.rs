@@ -25,7 +25,6 @@ use crate::encoding::{decode_to_utf8_with_warnings, resolve_encoding, ENCODING_S
 const MAX_STACK_DEPTH: usize = 256;
 const MAX_MERGED_CELLS: usize = 1024;
 const HTML_READ_CHUNK_BYTES: usize = 32 * 1024;
-const HTML_EVENT_QUEUE: usize = 64;
 
 /// Streaming decoder for HTML input.
 ///
@@ -63,7 +62,9 @@ impl crate::Decoder for HtmlDecoder {
         let encoding = resolve_encoding(&cfg.encoding, &sample)?;
         let reader = decode_to_utf8_with_warnings(src, encoding);
         let (row_limit, byte_limit) = (cfg.table_chunk_rows, cfg.table_chunk_bytes);
-        let (sender, receiver) = std::sync::mpsc::sync_channel(HTML_EVENT_QUEUE);
+        let (requests, request_rx) = std::sync::mpsc::channel::<()>();
+        let (response_tx, responses) =
+            std::sync::mpsc::channel::<Option<Result<IrEvent, DecodeError>>>();
         std::thread::Builder::new()
             .name("oryamd-html-tokenizer".to_owned())
             .spawn(move || {
@@ -82,14 +83,20 @@ impl crate::Decoder for HtmlDecoder {
                     finished: false,
                     fatal: None,
                 };
-                for event in iter.by_ref() {
-                    if sender.send(event).is_err() {
+                while request_rx.recv().is_ok() {
+                    let event = iter.next();
+                    let exhausted = event.is_none();
+                    if response_tx.send(event).is_err() || exhausted {
                         break;
                     }
                 }
             })
             .map_err(|error| DecodeError::Io(IoError::from(error)))?;
-        Ok(Box::new(receiver.into_iter()))
+        Ok(Box::new(HtmlStream {
+            requests,
+            responses,
+            finished: false,
+        }))
     }
 }
 
@@ -1207,6 +1214,33 @@ impl TokenSink for HtmlSink {
 
     fn end(&self) {
         self.state.borrow_mut().finish();
+    }
+}
+
+struct HtmlStream {
+    requests: std::sync::mpsc::Sender<()>,
+    responses: std::sync::mpsc::Receiver<Option<Result<IrEvent, DecodeError>>>,
+    finished: bool,
+}
+
+impl Iterator for HtmlStream {
+    type Item = Result<IrEvent, DecodeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        if self.requests.send(()).is_err() {
+            self.finished = true;
+            return None;
+        }
+        match self.responses.recv() {
+            Ok(Some(event)) => Some(event),
+            Ok(None) | Err(_) => {
+                self.finished = true;
+                None
+            }
+        }
     }
 }
 
