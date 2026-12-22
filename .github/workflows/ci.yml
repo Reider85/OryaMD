@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Format, clippy and docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run clippy
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Build rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --locked --no-deps
+
+  test:
+    name: Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            run_tests: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            run_tests: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            run_tests: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.target }}
+      - name: Run workspace tests
+        if: matrix.run_tests
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+      - name: Build workspace for target
+        if: ${{ !matrix.run_tests }}
+        run: cargo build --workspace --locked --target ${{ matrix.target }}
+      - name: Check all targets
+        if: ${{ !matrix.run_tests }}
+        run: cargo check --workspace --locked --all-targets --target ${{ matrix.target }}
+      - name: Smoke test target binary
+        if: ${{ !matrix.run_tests }}
+        run: ./target/${{ matrix.target }}/debug/oryamd formats
+
+  macos-universal2:
+    name: Test and universal2 build (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal2
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+      - name: Build x86_64 release
+        run: cargo build --workspace --locked --release --target x86_64-apple-darwin
+      - name: Build aarch64 release
+        run: cargo build --workspace --locked --release --target aarch64-apple-darwin
+      - name: Create and verify universal2 binary
+        run: |
+          mkdir -p target/universal2-apple-darwin/release
+          lipo -create \
+            target/x86_64-apple-darwin/release/oryamd \
+            target/aarch64-apple-darwin/release/oryamd \
+            -output target/universal2-apple-darwin/release/oryamd
+          lipo -info target/universal2-apple-darwin/release/oryamd
+          file target/universal2-apple-darwin/release/oryamd
+          ./target/universal2-apple-darwin/release/oryamd formats
+
+  corpus:
+    name: Golden corpus and metrics
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: corpus
+      - name: Ensure golden blessing is disabled
+        shell: bash
+        run: |
+          if [ -n "${BLESS_GOLDEN:-}" ]; then
+            echo "::error::BLESS_GOLDEN must not be set in CI"
+            exit 1
+          fi
+      - name: Run workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked -- --nocapture 2>&1 | tee corpus-tests.log
+      - name: Publish corpus metrics
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p oryamd-cli --test golden table_completeness_meets_threshold --locked -- --exact --nocapture 2>&1 | tee corpus-metrics.log
+          sed -n '/^## Table completeness/,/^{"total_completeness"/p' corpus-metrics.log > corpus-metrics.md
+          grep -q '^{"total_completeness"' corpus-metrics.md
+          {
+            echo "### Corpus metrics"
+            echo
+            cat corpus-metrics.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Check line coverage
+        run: cargo llvm-cov -p oryamd-core -p oryamd-detect -p oryamd-decoders --fail-under-lines 80
