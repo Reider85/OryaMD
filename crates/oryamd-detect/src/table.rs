@@ -25,25 +25,34 @@
 //! instead of copying every source line into every chunk:
 //! `table_delimiter` (the delimiter character), `table_outer_pipes` (whether
 //! every row was framed by outer `|`), `table_escaped_pipes` (whether `\|`
-//! occurred) and `table_lines` (number of consumed source lines). Together
-//! with `source_syntax` for the separator row, these describe the delimiter,
-//! framing and escaping policy of the detected syntax without duplicating cell
-//! text.
+//! occurred) and `table_lines` (number of source lines in the initial
+//! confirmation window). Together with `source_syntax` for the separator row,
+//! these describe the delimiter, framing and escaping policy of the detected
+//! syntax without duplicating cell text.
+//!
+//! [`Session`] continues a confirmed table across consecutive line windows,
+//! emitting full chunks as soon as they fill and closing the table with a
+//! single `is_last` when a real boundary is reached. Because every chunk must
+//! carry identical metadata, `header`, `align` and annotations are frozen from
+//! the confirmation window rather than accumulated over the whole table.
 //!
 //! Scope is tier 0/1 only: no X-coordinate clustering, no repair of ragged
 //! grids and no `DocProfile`; all evidence is local to the current line window.
 
+use std::collections::VecDeque;
+
 use memchr::memchr3;
 
 use oryamd_core::{
-    Align, AnnotationValue, Annotations, IrEvent, Span, TableChunk, ANNOTATION_HAS_HEADER,
-    ANNOTATION_SOURCE_SYNTAX, MAX_COLUMNS,
+    Align, AnnotationValue, Annotations, IrEvent, SourceKind, Span, TableChunk,
+    ANNOTATION_HAS_HEADER, ANNOTATION_SOURCE_SYNTAX, MAX_COLUMNS,
 };
 
+#[cfg(test)]
+use crate::rules::{detection, Detection};
 use crate::rules::{
-    detection, with_detection, Detection, RULE_TABLE_CONSISTENT, RULE_TABLE_SEPARATOR,
-    TABLE_CONFIDENCE, TABLE_CONFIDENCE_MAX, TABLE_MIN_CONFIDENCE, TABLE_ROW_BONUS,
-    TABLE_SEPARATOR_BONUS,
+    with_detection, RULE_TABLE_CONSISTENT, RULE_TABLE_SEPARATOR, TABLE_CONFIDENCE,
+    TABLE_CONFIDENCE_MAX, TABLE_MIN_CONFIDENCE, TABLE_ROW_BONUS, TABLE_SEPARATOR_BONUS,
 };
 
 const DELIMITERS: &[u8] = b"|\t;";
@@ -245,48 +254,152 @@ fn numeric_below(header: &[String], data: &[ParsedRow<'_>]) -> bool {
     })
 }
 
+/// Streaming table session started from the first bounded window.
+///
+/// `header`, `align` and the compact annotations are frozen from the initial
+/// confirmation run (at most [`crate::rules::WINDOW_MAX_LINES`] lines), so every
+/// chunk carries identical metadata and no full table is buffered. Only the
+/// current chunk is held until a non-matching line or end of paragraph closes
+/// the table with a single `is_last`.
+pub(crate) struct Session {
+    delimiter: u8,
+    width: usize,
+    header_spans: Vec<Span>,
+    align: Vec<Align>,
+    annotations: Annotations,
+    id: u64,
+    chunk_rows: usize,
+    chunk_bytes: usize,
+    pending: Vec<Vec<Span>>,
+    pending_bytes: usize,
+    emitted_first: bool,
+    ready: VecDeque<IrEvent>,
+}
+
+impl Session {
+    /// Confirms a table from the first window and returns the session and the
+    /// number of consumed lines. Any already-full chunks are available through
+    /// [`Self::take_ready`].
+    pub(crate) fn start(
+        lines: &[String],
+        chunk_rows: usize,
+        chunk_bytes: usize,
+        table_id: &mut u64,
+    ) -> Option<(Self, usize)> {
+        let first = lines.first()?;
+        let delimiter = delimiter_for(first)?;
+        let mut parsed: Vec<ParsedRow<'_>> = Vec::with_capacity(lines.len());
+        parsed.push(parse_row(first, delimiter));
+        let width = parsed[0].cells.len();
+        if width > MAX_COLUMNS {
+            return None;
+        }
+        while parsed.len() < lines.len() {
+            let row = parse_row(&lines[parsed.len()], delimiter);
+            if !is_candidate(&row, delimiter) || row.cells.len() != width {
+                break;
+            }
+            parsed.push(row);
+        }
+        if parsed.len() < 3 {
+            return None;
+        }
+        let metadata = start_metadata(&parsed, delimiter, width)?;
+        let id = *table_id;
+        *table_id = table_id.saturating_add(1);
+        let mut session = Self {
+            delimiter,
+            width,
+            header_spans: metadata.header,
+            align: metadata.align,
+            annotations: metadata.annotations,
+            id,
+            chunk_rows: chunk_rows.max(1),
+            chunk_bytes: chunk_bytes.max(1),
+            pending: Vec::new(),
+            pending_bytes: 0,
+            emitted_first: false,
+            ready: VecDeque::new(),
+        };
+        for cells in &metadata.data {
+            session.push_cells(fit_cells(cells, width));
+        }
+        Some((session, parsed.len()))
+    }
+
+    /// Continues the table with one more line of the same delimiter and width.
+    /// Returns `false` on a real boundary without consuming the line.
+    pub(crate) fn push_line(&mut self, line: &str) -> bool {
+        let row = parse_row(line, self.delimiter);
+        if !is_candidate(&row, self.delimiter) || row.cells.len() != self.width {
+            return false;
+        }
+        self.push_cells(fit_cells(&row.cells, self.width));
+        true
+    }
+
+    /// Drains chunks that became full while pushing rows.
+    pub(crate) fn take_ready(&mut self) -> Vec<IrEvent> {
+        self.ready.drain(..).collect()
+    }
+
+    /// Closes the table with exactly one `is_last` chunk.
+    pub(crate) fn finish(mut self) -> Vec<IrEvent> {
+        if !self.pending.is_empty() || !self.emitted_first {
+            self.emit_chunk(true);
+        }
+        self.ready.into_iter().collect()
+    }
+
+    fn push_cells(&mut self, cells: Vec<Span>) {
+        let bytes = spans_bytes(&cells);
+        if !self.pending.is_empty()
+            && (self.pending.len() >= self.chunk_rows
+                || self.pending_bytes.saturating_add(bytes) > self.chunk_bytes)
+        {
+            self.emit_chunk(false);
+        }
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        self.pending.push(cells);
+    }
+
+    fn emit_chunk(&mut self, is_last: bool) {
+        let rows = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        let is_first = !self.emitted_first;
+        self.emitted_first = true;
+        self.ready.push_back(IrEvent::TableChunk(TableChunk {
+            table_id: self.id,
+            source: SourceKind::Detected,
+            header: self.header_spans.clone(),
+            rows,
+            align: self.align.clone(),
+            is_first,
+            is_last,
+            annotations: self.annotations.clone(),
+        }));
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn detect(
     lines: &[String],
     chunk_rows: usize,
     chunk_bytes: usize,
     table_id: &mut u64,
 ) -> Option<Detection> {
-    let first = lines.first()?;
-    let delimiter = delimiter_for(first)?;
-    let mut parsed: Vec<ParsedRow<'_>> = Vec::with_capacity(lines.len());
-    parsed.push(parse_row(first, delimiter));
-    let width = parsed[0].cells.len();
-    if width > MAX_COLUMNS {
-        return None;
-    }
-    while parsed.len() < lines.len() {
-        let row = parse_row(&lines[parsed.len()], delimiter);
-        if !is_candidate(&row, delimiter) || row.cells.len() != width {
-            break;
-        }
-        parsed.push(row);
-    }
-    if parsed.len() < 3 {
-        return None;
-    }
-    build(
-        &parsed,
-        delimiter,
-        width,
-        chunk_rows.max(1),
-        chunk_bytes.max(1),
-        table_id,
-    )
+    let (session, consumed) = Session::start(lines, chunk_rows, chunk_bytes, table_id)?;
+    Some(detection(session.finish(), consumed))
 }
 
-fn build(
-    run: &[ParsedRow<'_>],
-    delimiter: u8,
-    width: usize,
-    chunk_rows: usize,
-    chunk_bytes: usize,
-    table_id: &mut u64,
-) -> Option<Detection> {
+struct StartMetadata {
+    header: Vec<Span>,
+    align: Vec<Align>,
+    annotations: Annotations,
+    data: Vec<Vec<String>>,
+}
+
+fn start_metadata(run: &[ParsedRow<'_>], delimiter: u8, width: usize) -> Option<StartMetadata> {
     let separator: Option<usize> = if run.len() >= 2
         && separator_aligns(&run[1].cells).is_some_and(|aligns| aligns.len() == width)
     {
@@ -324,8 +437,7 @@ fn build(
     let header_spans = header
         .map(|cells| fit_cells(&cells, width))
         .unwrap_or_default();
-    let rows: Vec<Vec<Span>> = data.iter().map(|cells| fit_cells(cells, width)).collect();
-    let extra_rows = rows.len().saturating_sub(1).min(20) as f64;
+    let extra_rows = data.len().saturating_sub(1).min(20) as f64;
     let confidence = (TABLE_CONFIDENCE
         + if separator.is_some() {
             TABLE_SEPARATOR_BONUS
@@ -372,48 +484,18 @@ fn build(
         ANNOTATION_TABLE_ESCAPED_PIPES.to_owned(),
         AnnotationValue::Bool(run.iter().any(|row| row.escaped_pipes > 0)),
     );
+    // Compact metadata from the confirmation window: identical in every chunk,
+    // independent of the final table length (bf-05 streaming).
     annotations.insert(
         ANNOTATION_TABLE_LINES.to_owned(),
         AnnotationValue::Int(run.len() as i64),
     );
-
-    let id = *table_id;
-    *table_id = table_id.saturating_add(1);
-
-    let mut groups: Vec<Vec<Vec<Span>>> = Vec::new();
-    let mut current: Vec<Vec<Span>> = Vec::new();
-    let mut current_bytes = 0usize;
-    for row in rows {
-        let bytes = spans_bytes(&row);
-        if !current.is_empty()
-            && (current.len() >= chunk_rows || current_bytes.saturating_add(bytes) > chunk_bytes)
-        {
-            groups.push(std::mem::take(&mut current));
-            current_bytes = 0;
-        }
-        current_bytes = current_bytes.saturating_add(bytes);
-        current.push(row);
-    }
-    groups.push(current);
-
-    let total = groups.len();
-    let events = groups
-        .into_iter()
-        .enumerate()
-        .map(|(index, group)| {
-            IrEvent::TableChunk(TableChunk {
-                table_id: id,
-                source: oryamd_core::SourceKind::Detected,
-                header: header_spans.clone(),
-                rows: group,
-                align: align.clone(),
-                is_first: index == 0,
-                is_last: index + 1 == total,
-                annotations: annotations.clone(),
-            })
-        })
-        .collect();
-    Some(detection(events, run.len()))
+    Some(StartMetadata {
+        header: header_spans,
+        align,
+        annotations,
+        data,
+    })
 }
 
 fn spans_bytes(spans: &[Span]) -> usize {
@@ -831,6 +913,51 @@ mod tests {
             );
         }
         validate_detection(&found);
+    }
+
+    #[test]
+    fn session_continues_across_windows_with_frozen_metadata() {
+        let mut lines = lines(&["Name|Value|Unit", "---|---:|---", "r1|1|u"]);
+        for index in 3..22 {
+            lines.push(format!("r{index}|{index}|u"));
+        }
+        let mut id = 0;
+        let (mut session, consumed) = Session::start(&lines[..3], 2, 1024 * 1024, &mut id).unwrap();
+        assert_eq!(consumed, 3);
+        let mut events = session.take_ready();
+        for line in &lines[3..] {
+            assert!(session.push_line(line), "same width must continue table");
+            events.extend(session.take_ready());
+        }
+        events.extend(session.finish());
+
+        assert_eq!(id, 1);
+        let chunks: Vec<&TableChunk> = events
+            .iter()
+            .map(|event| match event {
+                IrEvent::TableChunk(chunk) => chunk,
+                other => panic!("expected chunk, got {other:?}"),
+            })
+            .collect();
+        assert!(chunks.len() >= 2);
+        assert_eq!(chunks.iter().filter(|c| c.is_first).count(), 1);
+        assert_eq!(chunks.iter().filter(|c| c.is_last).count(), 1);
+        assert_eq!(chunks.iter().map(|c| c.rows.len()).sum::<usize>(), 20);
+        for chunk in &chunks {
+            assert_eq!(chunk.table_id, 0);
+            assert_eq!(chunk.header, chunks[0].header);
+            assert_eq!(chunk.align, chunks[0].align);
+            assert_eq!(chunk.annotations, chunks[0].annotations);
+            assert_eq!(
+                chunk.annotations.get(ANNOTATION_TABLE_LINES),
+                Some(&AnnotationValue::Int(3))
+            );
+        }
+        let mut validator = TableChunkValidator::new();
+        for event in &events {
+            validator.validate(event).expect("valid chunk protocol");
+        }
+        validator.finish().expect("table closed");
     }
 
     #[test]

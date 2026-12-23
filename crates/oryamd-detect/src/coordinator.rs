@@ -1,4 +1,13 @@
 //! Streaming coordinator of the MVP structure detectors.
+//!
+//! Raw paragraphs are processed iteratively through a bounded line cursor
+//! ([`window::Cursor`]): every step looks at one window of at most
+//! `WINDOW_MAX_LINES` / `WINDOW_MAX_BYTES` and either starts or continues a
+//! table/list session, emits a heading, or emits a bounded paragraph. A small
+//! carry-over ([`CARRY_LINES`]) keeps structures that straddle a window
+//! boundary from being missed without enlarging the window. Only one window,
+//! the current table chunk and the original paragraph block are held at a
+//! time; the document is never collected.
 
 use std::collections::VecDeque;
 
@@ -9,9 +18,17 @@ use oryamd_core::{
 
 use crate::heading;
 use crate::list;
-use crate::rules::Detection;
+use crate::rules::{Detection, WINDOW_MAX_BYTES, WINDOW_MAX_LINES};
 use crate::table;
 use crate::window;
+
+/// Lines carried from the end of an unrecognized window into the next one.
+///
+/// Two lines cover the shortest structures that can straddle a window
+/// boundary: a three-row table, a two-line underlined heading and a pair of
+/// numbered list items. At least one line is always consumed, so long
+/// paragraphs with no structure always make progress.
+const CARRY_LINES: usize = 2;
 
 /// Lazy iterator returned by [`crate::analyze`].
 pub struct Analyzer {
@@ -19,6 +36,9 @@ pub struct Analyzer {
     cfg: DetectCfg,
     ready: VecDeque<IrEvent>,
     next_table_id: u64,
+    cursor: Option<window::Cursor>,
+    table: Option<table::Session>,
+    list: Option<list::Session>,
 }
 
 impl Analyzer {
@@ -28,6 +48,9 @@ impl Analyzer {
             cfg,
             ready: VecDeque::new(),
             next_table_id: 0,
+            cursor: None,
+            table: None,
+            list: None,
         }
     }
 
@@ -39,42 +62,199 @@ impl Analyzer {
         }
     }
 
-    fn process_block(&mut self, block: Block) -> Vec<IrEvent> {
+    fn begin_block(&mut self, block: Block) -> Result<window::Cursor, Block> {
         if !self.eligible(&block) || !matches!(block.kind, BlockKind::Paragraph { .. }) {
-            return vec![IrEvent::Block(block)];
+            return Err(block);
         }
         let Some(text) = window::paragraph_text(&block) else {
-            return vec![IrEvent::Block(block)];
+            return Err(block);
         };
-        let lines = window::split_lines(&text);
-        let (view, rest) = window::take_window(
-            &lines,
-            crate::rules::WINDOW_MAX_LINES,
-            crate::rules::WINDOW_MAX_BYTES,
-        );
+        if text.is_empty() {
+            return Err(block);
+        }
+        Ok(window::Cursor::new(
+            text,
+            block.source,
+            block.annotations.clone(),
+        ))
+    }
+
+    /// Advances the active paragraph/session by one bounded step.
+    /// Returns `false` when the analyzer needs the next input event.
+    fn step(&mut self) -> bool {
+        if self.table.is_some() {
+            self.step_table();
+            return true;
+        }
+        if self.list.is_some() {
+            self.step_list();
+            return true;
+        }
+        let Some(cursor) = self.cursor.as_mut() else {
+            return false;
+        };
+        if cursor.is_empty() {
+            self.cursor = None;
+            return true;
+        }
+        let view = cursor.window(WINDOW_MAX_LINES, WINDOW_MAX_BYTES);
         if view.is_empty() {
-            return vec![IrEvent::Block(block)];
+            self.cursor = None;
+            return true;
+        }
+        let at_start = cursor.at_start();
+        let has_more = cursor.has_more_after(view.len());
+
+        // Try every line of the bounded window as a structure start: a table
+        // or list may begin anywhere after plain prose within the same
+        // paragraph. At most WINDOW_MAX_LINES attempts are made.
+        for start in 0..view.len() {
+            let slice = &view[start..];
+            if let Some((mut session, consumed)) = table::Session::start(
+                slice,
+                TABLE_CHUNK_MAX_ROWS,
+                TABLE_CHUNK_MAX_BYTES,
+                &mut self.next_table_id,
+            ) {
+                self.emit_paragraph_prefix(start, true);
+                self.ready.extend(session.take_ready());
+                if let Some(cursor) = self.cursor.as_mut() {
+                    cursor.advance_lines(consumed);
+                    cursor.mark_detected();
+                }
+                self.table = Some(session);
+                return true;
+            }
+            if let Some((session, consumed)) = list::Session::start(slice) {
+                self.emit_paragraph_prefix(start, true);
+                if let Some(cursor) = self.cursor.as_mut() {
+                    cursor.advance_lines(consumed);
+                    cursor.mark_detected();
+                }
+                self.list = Some(session);
+                return true;
+            }
+            let candidate = if at_start && start == 0 {
+                heading::detect(slice)
+            } else {
+                heading::detect_in_window(slice)
+            };
+            if let Some(Detection { events, consumed }) = candidate {
+                self.emit_paragraph_prefix(start, true);
+                self.ready.extend(events);
+                if let Some(cursor) = self.cursor.as_mut() {
+                    cursor.advance_lines(consumed);
+                    cursor.mark_detected();
+                }
+                return true;
+            }
         }
 
-        let detection = table::detect(
-            &view,
-            TABLE_CHUNK_MAX_ROWS,
-            TABLE_CHUNK_MAX_BYTES,
-            &mut self.next_table_id,
-        )
-        .or_else(|| list::detect(&view))
-        .or_else(|| heading::detect(&view));
-        let Some(Detection { events, consumed }) = detection else {
-            return vec![IrEvent::Block(block)];
+        // No structure in this window: emit a bounded paragraph and keep a
+        // small overlap so structures crossing the boundary are still found.
+        let carried = if has_more {
+            CARRY_LINES.min(view.len().saturating_sub(1))
+        } else {
+            0
         };
+        self.emit_paragraph_prefix(view.len() - carried, false);
+        true
+    }
 
-        let mut tail = view[consumed.min(view.len())..].to_vec();
-        tail.extend(rest);
-        let mut output = events;
-        if !tail.is_empty() {
-            output.push(IrEvent::Block(window::remainder_block(&tail)));
+    fn emit_paragraph_prefix(&mut self, count: usize, detected: bool) {
+        if count == 0 {
+            return;
         }
-        output
+        let Some(cursor) = self.cursor.as_mut() else {
+            return;
+        };
+        if detected {
+            cursor.mark_detected();
+        }
+        let text = cursor.consume_lines(count);
+        let block = cursor.paragraph_block(text);
+        self.ready.push_back(IrEvent::Block(block));
+    }
+
+    fn step_table(&mut self) {
+        let Some(view) = self
+            .cursor
+            .as_ref()
+            .map(|cursor| cursor.window(WINDOW_MAX_LINES, WINDOW_MAX_BYTES))
+        else {
+            self.finish_table();
+            return;
+        };
+        let mut consumed = 0usize;
+        let mut ended = false;
+        {
+            let session = self.table.as_mut().expect("active table session");
+            for line in &view {
+                if session.push_line(line) {
+                    consumed += 1;
+                } else {
+                    ended = true;
+                    break;
+                }
+            }
+            self.ready.extend(session.take_ready());
+        }
+        if let Some(cursor) = self.cursor.as_mut() {
+            cursor.advance_lines(consumed);
+        }
+        let exhausted = self
+            .cursor
+            .as_ref()
+            .map_or(true, |cursor| cursor.is_empty());
+        if ended || exhausted {
+            self.finish_table();
+        }
+    }
+
+    fn finish_table(&mut self) {
+        if let Some(session) = self.table.take() {
+            self.ready.extend(session.finish());
+        }
+    }
+
+    fn step_list(&mut self) {
+        let Some(view) = self
+            .cursor
+            .as_ref()
+            .map(|cursor| cursor.window(WINDOW_MAX_LINES, WINDOW_MAX_BYTES))
+        else {
+            self.finish_list();
+            return;
+        };
+        let mut consumed = 0usize;
+        let mut ended = false;
+        {
+            let session = self.list.as_mut().expect("active list session");
+            for line in &view {
+                if session.push_line(line) {
+                    consumed += 1;
+                } else {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        if let Some(cursor) = self.cursor.as_mut() {
+            cursor.advance_lines(consumed);
+        }
+        let exhausted = self
+            .cursor
+            .as_ref()
+            .map_or(true, |cursor| cursor.is_empty());
+        if ended || exhausted {
+            self.finish_list();
+        }
+    }
+
+    fn finish_list(&mut self) {
+        if let Some(session) = self.list.take() {
+            self.ready.push_back(session.finish());
+        }
     }
 }
 
@@ -86,6 +266,9 @@ impl Iterator for Analyzer {
             if let Some(event) = self.ready.pop_front() {
                 return Some(Ok(event));
             }
+            if self.step() {
+                continue;
+            }
             let event = self.input.next()?;
             match event {
                 Err(error) => return Some(Err(error)),
@@ -95,10 +278,10 @@ impl Iterator for Analyzer {
                     }
                     return Some(Ok(IrEvent::TableChunk(chunk)));
                 }
-                Ok(IrEvent::Block(block)) => {
-                    let events = self.process_block(block);
-                    self.ready.extend(events);
-                }
+                Ok(IrEvent::Block(block)) => match self.begin_block(block) {
+                    Ok(cursor) => self.cursor = Some(cursor),
+                    Err(block) => return Some(Ok(IrEvent::Block(block))),
+                },
             }
         }
     }

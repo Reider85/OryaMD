@@ -24,7 +24,12 @@ use crate::rules::{
 };
 use crate::table::is_table_candidate;
 
-pub(crate) fn detect(lines: &[String]) -> Option<Detection> {
+/// Detects structural headings (underline and numbering) inside a window.
+///
+/// The single-short-line rule is intentionally excluded: it applies only when
+/// the whole input paragraph is one line (see [`detect`]), not to an arbitrary
+/// window or tail of a multi-line paragraph.
+pub(crate) fn detect_in_window(lines: &[String]) -> Option<Detection> {
     let first = lines.first()?;
     if !is_candidate(first) {
         return None;
@@ -50,6 +55,18 @@ pub(crate) fn detect(lines: &[String]) -> Option<Detection> {
             RULE_HEADING_NUMBERING,
             1,
         );
+    }
+    None
+}
+
+/// Detects headings in a whole paragraph, including the single-short-line rule.
+pub(crate) fn detect(lines: &[String]) -> Option<Detection> {
+    if let Some(found) = detect_in_window(lines) {
+        return Some(found);
+    }
+    let first = lines.first()?;
+    if !is_candidate(first) {
+        return None;
     }
     if lines.len() == 1 {
         return build(

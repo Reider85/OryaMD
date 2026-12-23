@@ -6,7 +6,7 @@ use std::sync::Arc;
 use oryamd_core::{
     Align, AnnotationValue, Annotations, Block, BlockKind, DecodeError, DetectCfg, DetectMode,
     IrEvent, IrStream, SourceKind, Span, TableChunk, TableChunkValidator,
-    ANNOTATION_ORIGINAL_MARKER, ANNOTATION_SOURCE_SYNTAX,
+    ANNOTATION_ORIGINAL_MARKER, ANNOTATION_RULE, ANNOTATION_SOURCE_SYNTAX,
 };
 use proptest::prelude::*;
 
@@ -803,6 +803,289 @@ proptest! {
         1..80,
     )) {
         let text: String = chars.into_iter().collect();
+        let first = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+        let second = collected(stream(first.clone()), DetectMode::Auto);
+        prop_assert_eq!(format!("{first:?}"), format!("{second:?}"));
+    }
+}
+
+fn assert_idempotent(events: &[IrEvent]) {
+    let second = collected(stream(events.to_vec()), DetectMode::Auto);
+    assert_eq!(format!("{events:?}"), format!("{second:?}"));
+}
+
+fn assert_preserves_chars(text: &str, output: &[IrEvent]) {
+    let haystack: String = output.iter().map(event_chars).collect();
+    let needle = expected_chars(text, output);
+    assert!(
+        is_subsequence(&needle, &haystack),
+        "needle={needle} haystack={haystack}"
+    );
+}
+
+fn assert_valid_chunks(output: &[IrEvent]) {
+    let mut validator = TableChunkValidator::new();
+    for event in output {
+        validator.validate(event).expect("valid chunk protocol");
+    }
+    validator.finish().expect("table closed");
+}
+
+fn chunks_of(output: &[IrEvent]) -> Vec<&TableChunk> {
+    output
+        .iter()
+        .filter_map(|event| match event {
+            IrEvent::TableChunk(chunk) => Some(chunk),
+            IrEvent::Block(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn long_table_in_one_paragraph_is_a_single_table() {
+    let mut lines = vec!["| Name | Value |".to_owned(), "| --- | ---: |".to_owned()];
+    for index in 0..20 {
+        lines.push(format!("| row{index} | {index} |"));
+    }
+    let text = lines.join("\n");
+    let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+    assert!(
+        output
+            .iter()
+            .all(|event| matches!(event, IrEvent::TableChunk(_))),
+        "no remainder paragraphs for a long table"
+    );
+    let chunks = chunks_of(&output);
+    assert_eq!(
+        chunks.iter().map(|chunk| chunk.rows.len()).sum::<usize>(),
+        20
+    );
+    assert_eq!(chunks.iter().filter(|chunk| chunk.is_first).count(), 1);
+    assert_eq!(chunks.iter().filter(|chunk| chunk.is_last).count(), 1);
+    for chunk in &chunks {
+        assert_eq!(chunk.header.len(), 2);
+        assert_eq!(chunk.align, vec![Align::None, Align::Right]);
+        assert_eq!(chunk.annotations, chunks[0].annotations);
+    }
+    assert_valid_chunks(&output);
+    assert_preserves_chars(&text, &output);
+    assert_idempotent(&output);
+}
+
+#[test]
+fn table_after_window_boundary_in_one_paragraph() {
+    let mut lines: Vec<String> = (0..9)
+        .map(|index| format!("Sentence number {index}."))
+        .collect();
+    lines.push("| Name | Value |".to_owned());
+    lines.push("| --- | --- |".to_owned());
+    for index in 0..10 {
+        lines.push(format!("| r{index} | {index} |"));
+    }
+    let text = lines.join("\n");
+    let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+    assert_valid_chunks(&output);
+    let chunks = chunks_of(&output);
+    assert_eq!(
+        chunks.iter().map(|chunk| chunk.rows.len()).sum::<usize>(),
+        10
+    );
+    assert_eq!(chunks.iter().filter(|chunk| chunk.is_first).count(), 1);
+    assert_eq!(chunks.iter().filter(|chunk| chunk.is_last).count(), 1);
+
+    let prose: String = output
+        .iter()
+        .filter_map(|event| match event {
+            IrEvent::Block(Block {
+                kind: BlockKind::Paragraph { spans },
+                source: SourceKind::Raw | SourceKind::Detected,
+                ..
+            }) => Some(spans_chars(spans)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    let expected_prose: String = lines[..9].join("\n");
+    assert_eq!(prose.trim_end_matches('\n'), expected_prose);
+    assert_preserves_chars(&text, &output);
+    assert_idempotent(&output);
+}
+
+#[test]
+fn table_then_list_then_heading_in_one_paragraph() {
+    let mut lines = vec!["| Name | Value |".to_owned(), "| --- | ---: |".to_owned()];
+    for index in 0..10 {
+        lines.push(format!("| r{index} | {index} |"));
+    }
+    for index in 0..10 {
+        lines.push(format!("- bullet {index}"));
+    }
+    lines.push("1. Conclusion".to_owned());
+    let text = lines.join("\n");
+    let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+    assert_valid_chunks(&output);
+
+    let first_list = output
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                IrEvent::Block(Block {
+                    kind: BlockKind::List { .. },
+                    ..
+                })
+            )
+        })
+        .expect("list after table");
+    assert!(first_list > 0);
+    assert!(output[..first_list]
+        .iter()
+        .all(|event| matches!(event, IrEvent::TableChunk(_))));
+    assert_eq!(
+        chunks_of(&output[..first_list])
+            .iter()
+            .map(|c| c.rows.len())
+            .sum::<usize>(),
+        10
+    );
+
+    let items = match &output[first_list] {
+        IrEvent::Block(Block {
+            kind: BlockKind::List { items, .. },
+            source: SourceKind::Detected,
+            ..
+        }) => items,
+        other => panic!("expected list, got {other:?}"),
+    };
+    assert_eq!(items.len(), 10);
+    assert!(items.iter().all(|item| item.depth == 0));
+
+    assert_eq!(output.len(), first_list + 2, "exactly one trailing heading");
+    match &output[first_list + 1] {
+        IrEvent::Block(Block {
+            kind: BlockKind::Heading { level: 1, spans },
+            source: SourceKind::Detected,
+            ..
+        }) => assert_eq!(spans_chars(spans), "1. Conclusion"),
+        other => panic!("expected heading, got {other:?}"),
+    }
+    assert_preserves_chars(&text, &output);
+    assert_idempotent(&output);
+}
+
+#[test]
+fn list_longer_than_window_is_a_single_list() {
+    let lines: Vec<String> = (0..12)
+        .map(|index| {
+            if index % 2 == 0 {
+                format!("- item {index}")
+            } else {
+                format!("  - item {index}")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+    assert_eq!(output.len(), 1);
+    let items = match &output[0] {
+        IrEvent::Block(Block {
+            kind: BlockKind::List { items, .. },
+            source: SourceKind::Detected,
+            annotations,
+        }) => {
+            assert!(matches!(
+                annotations.get(ANNOTATION_ORIGINAL_MARKER),
+                Some(AnnotationValue::List(values)) if values.len() == 12
+            ));
+            items
+        }
+        other => panic!("expected one list, got {other:?}"),
+    };
+    assert_eq!(items.len(), 12);
+    assert_eq!(
+        items.iter().map(|item| item.depth).collect::<Vec<_>>(),
+        (0..12)
+            .map(|index| u8::from(index % 2 != 0))
+            .collect::<Vec<_>>()
+    );
+    assert_preserves_chars(&text, &output);
+    assert_idempotent(&output);
+}
+
+#[test]
+fn table_and_trailing_prose_emit_bounded_paragraphs() {
+    let mut lines = vec!["| Name | Value |".to_owned(), "| --- | --- |".to_owned()];
+    for index in 0..10 {
+        lines.push(format!("| r{index} | {index} |"));
+    }
+    let prose: Vec<String> = (0..20)
+        .map(|index| format!("Trailing prose line number {index}."))
+        .collect();
+    lines.extend(prose.iter().cloned());
+    let text = lines.join("\n");
+    let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+    assert_valid_chunks(&output);
+    assert_eq!(
+        chunks_of(&output)
+            .iter()
+            .map(|c| c.rows.len())
+            .sum::<usize>(),
+        10
+    );
+
+    let mut paragraphs = Vec::new();
+    for event in &output {
+        if let IrEvent::Block(block) = event {
+            assert_eq!(block.source, SourceKind::Detected);
+            assert_eq!(
+                block.annotations.get(ANNOTATION_RULE),
+                Some(&AnnotationValue::Str("remainder".into()))
+            );
+            let BlockKind::Paragraph { spans } = &block.kind else {
+                panic!("expected remainder paragraph, got {:?}", block.kind);
+            };
+            paragraphs.push(spans_chars(spans));
+        }
+    }
+    assert!(!paragraphs.is_empty());
+    assert_eq!(paragraphs.concat().trim_end_matches('\n'), prose.join("\n"));
+    assert_preserves_chars(&text, &output);
+    assert_idempotent(&output);
+}
+
+fn arb_line() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("alpha beta gamma".to_owned()),
+        Just("row1|row2|row3".to_owned()),
+        Just("| --- | --- | --- |".to_owned()),
+        Just("- bullet item".to_owned()),
+        Just("  - nested item".to_owned()),
+        Just("1. Numbered".to_owned()),
+        Just("Title".to_owned()),
+        Just("===".to_owned()),
+        Just("plain sentence.".to_owned()),
+        "[a-z0-9|\\- ]{1,12}",
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn long_paragraphs_preserve_characters(lines in prop::collection::vec(arb_line(), 1..40)) {
+        let text = lines.join("\n");
+        let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
+        let haystack: String = output.iter().map(event_chars).collect();
+        let needle = expected_chars(&text, &output);
+        prop_assert!(
+            is_subsequence(&needle, &haystack),
+            "needle={needle} haystack={haystack}"
+        );
+    }
+
+    #[test]
+    fn long_paragraphs_are_idempotent(lines in prop::collection::vec(arb_line(), 1..40)) {
+        let text = lines.join("\n");
         let first = collected(stream(vec![raw(&text)]), DetectMode::Auto);
         let second = collected(stream(first.clone()), DetectMode::Auto);
         prop_assert_eq!(format!("{first:?}"), format!("{second:?}"));

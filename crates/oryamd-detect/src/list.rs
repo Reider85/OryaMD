@@ -17,18 +17,20 @@
 //!
 //! MVP limitation: continuation lines are **not** glued to the previous item
 //! (that is ALPHA E6-6). An unmarked line that shares the raw paragraph with a
-//! list is emitted by the coordinator as a separate remainder `Paragraph`, so
-//! no content is lost. No `DocProfile` is used: all evidence is local to the
-//! current line window.
+//! list is emitted by the coordinator as a separate `Paragraph`, so no content
+//! is lost. No `DocProfile` is used: all evidence is local to the current line
+//! window, while a confirmed list may be extended across consecutive windows
+//! by [`Session`].
 
 use oryamd_core::{
     AnnotationValue, Annotations, Block, BlockKind, IrEvent, ListItem, SourceKind, Span,
     ANNOTATION_ORIGINAL_MARKER,
 };
 
+#[cfg(test)]
+use crate::rules::{detection, Detection};
 use crate::rules::{
-    detection, with_detection, Detection, LIST_CONFIDENCE, LIST_SINGLE_CONFIDENCE,
-    RULE_LIST_BULLET, RULE_LIST_NUMBERED,
+    with_detection, LIST_CONFIDENCE, LIST_SINGLE_CONFIDENCE, RULE_LIST_BULLET, RULE_LIST_NUMBERED,
 };
 
 const BULLETS: [char; 6] = ['•', '—', '-', '*', '▪', '·'];
@@ -163,79 +165,128 @@ pub(crate) fn is_decimal_numbered_line(line: &str) -> bool {
     parse_marker(line).is_some_and(|marker| marker.needs_series && marker.token.ends_with('.'))
 }
 
-pub(crate) fn detect(lines: &[String]) -> Option<Detection> {
-    let first = parse_marker(lines.first()?)?;
-    let ordered = first.ordered;
-    let mut raw = Vec::new();
-    for line in lines {
+/// Streaming list session over one paragraph.
+///
+/// A list is a single atomic `Block`, so its items are accumulated only for the
+/// current paragraph (bounded by `PARAGRAPH_MAX_BYTES`); the document is never
+/// collected and the coordinator still looks at one bounded line window at a
+/// time. Depth normalisation is deferred to [`Self::finish`] so that a list
+/// longer than one window keeps consistent depths and one `original_marker`
+/// annotation.
+pub(crate) struct Session {
+    ordered: bool,
+    start: u32,
+    raw: Vec<Marker>,
+}
+
+impl Session {
+    pub(crate) fn start(lines: &[String]) -> Option<(Self, usize)> {
+        let first = parse_marker(lines.first()?)?;
+        let ordered = first.ordered;
+        let mut raw = Vec::new();
+        for line in lines {
+            match parse_marker(line) {
+                Some(marker) if marker.ordered == ordered => raw.push(marker),
+                _ => break,
+            }
+        }
+        if first.needs_series && raw.len() < 2 {
+            return None;
+        }
+        let consumed = raw.len();
+        Some((
+            Self {
+                ordered,
+                start: first.start,
+                raw,
+            },
+            consumed,
+        ))
+    }
+
+    /// Continues the list while the next line starts with a marker of the same
+    /// ordered/unordered family; returns `false` at a real boundary.
+    pub(crate) fn push_line(&mut self, line: &str) -> bool {
         match parse_marker(line) {
-            Some(marker) if marker.ordered == ordered => raw.push(marker),
-            _ => break,
+            Some(marker) if marker.ordered == self.ordered => {
+                self.raw.push(marker);
+                true
+            }
+            _ => false,
         }
     }
-    if first.needs_series && raw.len() < 2 {
-        return None;
-    }
 
-    let mut indents: Vec<usize> = raw.iter().map(|marker| marker.indent).collect();
-    indents.sort_unstable();
-    indents.dedup();
-    let mut steps: Vec<usize> = indents
-        .windows(2)
-        .map(|window| window[1] - window[0])
-        .filter(|step| *step > 0)
-        .collect();
-    steps.sort_unstable();
-    let step = steps.first().copied().unwrap_or(0);
-    let step = if step == 0 { 4 } else { steps[steps.len() / 2] };
-
-    let items: Vec<ListItem> = raw
-        .iter()
-        .map(|marker| ListItem {
-            depth: (marker.indent / step).min(255) as u8,
-            task: marker.task,
-            blocks: vec![Block::new(
-                BlockKind::Paragraph {
-                    spans: vec![Span::Text(marker.text.clone())],
-                },
-                SourceKind::Detected,
-            )],
-        })
-        .collect();
-
-    let mut annotations = Annotations::new();
-    let (confidence, rule) = if ordered {
-        (LIST_CONFIDENCE, RULE_LIST_NUMBERED)
-    } else {
-        (
-            if items.len() == 1 {
-                LIST_SINGLE_CONFIDENCE
-            } else {
-                LIST_CONFIDENCE
-            },
-            RULE_LIST_BULLET,
-        )
-    };
-    with_detection(&mut annotations, confidence, rule);
-    annotations.insert(
-        ANNOTATION_ORIGINAL_MARKER.to_owned(),
-        AnnotationValue::List(
-            raw.iter()
-                .map(|marker| AnnotationValue::Str(marker.token.clone()))
-                .collect(),
-        ),
-    );
-
-    let block = Block::with_annotations(
-        BlockKind::List {
+    pub(crate) fn finish(self) -> IrEvent {
+        let Self {
             ordered,
-            start: first.start,
-            items,
-        },
-        SourceKind::Detected,
-        annotations,
-    );
-    Some(detection(vec![IrEvent::Block(block)], raw.len()))
+            start,
+            raw,
+        } = self;
+        let mut indents: Vec<usize> = raw.iter().map(|marker| marker.indent).collect();
+        indents.sort_unstable();
+        indents.dedup();
+        let mut steps: Vec<usize> = indents
+            .windows(2)
+            .map(|window| window[1] - window[0])
+            .filter(|step| *step > 0)
+            .collect();
+        steps.sort_unstable();
+        let step = steps.first().copied().unwrap_or(0);
+        let step = if step == 0 { 4 } else { steps[steps.len() / 2] };
+
+        let items: Vec<ListItem> = raw
+            .iter()
+            .map(|marker| ListItem {
+                depth: (marker.indent / step).min(255) as u8,
+                task: marker.task,
+                blocks: vec![Block::new(
+                    BlockKind::Paragraph {
+                        spans: vec![Span::Text(marker.text.clone())],
+                    },
+                    SourceKind::Detected,
+                )],
+            })
+            .collect();
+
+        let mut annotations = Annotations::new();
+        let (confidence, rule) = if ordered {
+            (LIST_CONFIDENCE, RULE_LIST_NUMBERED)
+        } else {
+            (
+                if items.len() == 1 {
+                    LIST_SINGLE_CONFIDENCE
+                } else {
+                    LIST_CONFIDENCE
+                },
+                RULE_LIST_BULLET,
+            )
+        };
+        with_detection(&mut annotations, confidence, rule);
+        annotations.insert(
+            ANNOTATION_ORIGINAL_MARKER.to_owned(),
+            AnnotationValue::List(
+                raw.iter()
+                    .map(|marker| AnnotationValue::Str(marker.token.clone()))
+                    .collect(),
+            ),
+        );
+
+        IrEvent::Block(Block::with_annotations(
+            BlockKind::List {
+                ordered,
+                start,
+                items,
+            },
+            SourceKind::Detected,
+            annotations,
+        ))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn detect(lines: &[String]) -> Option<Detection> {
+    let (session, consumed) = Session::start(lines)?;
+    Some(detection(vec![session.finish()], consumed))
 }
 
 #[cfg(test)]
@@ -485,6 +536,24 @@ mod tests {
             marker_tokens(&found.events[0]),
             vec!["3.".to_owned(), "4.".to_owned()]
         );
+    }
+
+    #[test]
+    fn session_accumulates_items_across_windows() {
+        let mut lines: Vec<String> = (0..14).map(|i| format!("- item {i}")).collect();
+        lines.push("plain tail".into());
+        let (mut session, consumed) = Session::start(&lines[..3]).expect("list");
+        assert_eq!(consumed, 3);
+        for line in &lines[3..] {
+            if !session.push_line(line) {
+                break;
+            }
+        }
+        let event = session.finish();
+        let (_, _, items) = list_kind(&event);
+        assert_eq!(items.len(), 14);
+        assert!(items.iter().all(|item| item.depth == 0));
+        assert_eq!(marker_tokens(&event).len(), 14);
     }
 
     #[test]
