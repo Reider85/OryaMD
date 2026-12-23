@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use oryamd_core::{
-    Align, AnnotationValue, Block, BlockKind, DecodeError, DetectCfg, DetectMode, IrEvent,
-    IrStream, SourceKind, Span, TableChunk, TableChunkValidator, ANNOTATION_ORIGINAL_MARKER,
-    ANNOTATION_SOURCE_SYNTAX,
+    Align, AnnotationValue, Annotations, Block, BlockKind, DecodeError, DetectCfg, DetectMode,
+    IrEvent, IrStream, SourceKind, Span, TableChunk, TableChunkValidator,
+    ANNOTATION_ORIGINAL_MARKER, ANNOTATION_SOURCE_SYNTAX,
 };
 use proptest::prelude::*;
 
@@ -104,21 +104,21 @@ fn block_chars(block: &Block) -> String {
     }
 }
 
+fn annotation_chars(annotations: &Annotations) -> String {
+    let mut out = String::new();
+    for key in [ANNOTATION_SOURCE_SYNTAX, "table_delimiter"] {
+        if let Some(AnnotationValue::Str(text)) = annotations.get(key) {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
 fn event_chars(event: &IrEvent) -> String {
     match event {
         IrEvent::Block(block) => block_chars(block),
         IrEvent::TableChunk(table) => {
             let mut out = String::new();
-            if let Some(AnnotationValue::List(lines)) =
-                table.annotations.get("original_table_lines")
-            {
-                for line in lines {
-                    if let AnnotationValue::Str(text) = line {
-                        out.push_str(text);
-                    }
-                }
-                return out;
-            }
             for cell in &table.header {
                 out.push_str(&spans_chars(std::slice::from_ref(cell)));
             }
@@ -132,9 +132,29 @@ fn event_chars(event: &IrEvent) -> String {
                     out.push_str(&spans_chars(std::slice::from_ref(cell)));
                 }
             }
+            out.push_str(&annotation_chars(&table.annotations));
             out
         }
     }
+}
+
+/// Delimiter characters of detected tables are carried by compact metadata
+/// (`table_delimiter`), not repeated per row, so they are not part of the
+/// character-by-character cell preservation check.
+fn expected_chars(text: &str, output: &[IrEvent]) -> String {
+    let delimiters: Vec<char> = output
+        .iter()
+        .filter_map(|event| match event {
+            IrEvent::TableChunk(table) => match table.annotations.get("table_delimiter") {
+                Some(AnnotationValue::Str(value)) => value.chars().next(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    text.chars()
+        .filter(|ch| !ch.is_whitespace() && !delimiters.contains(ch))
+        .collect()
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
@@ -251,7 +271,52 @@ fn one_raw_paragraph_splits_into_table_and_remainder_without_loss() {
         other => panic!("expected remainder paragraph, got {other:?}"),
     }
     let haystack: String = output.iter().map(event_chars).collect();
-    let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let needle = expected_chars(text, &output);
+    assert!(
+        is_subsequence(&needle, &haystack),
+        "needle={needle} haystack={haystack}"
+    );
+}
+
+#[test]
+fn outer_pipe_table_through_analyze_has_no_extra_columns() {
+    let text = "| a | b |\n| --- | :---: |\n| 1 | 2 |\n| 3 | 4 |\ntail";
+    let output = collected(stream(vec![raw(text)]), DetectMode::Auto);
+    assert_eq!(output.len(), 2);
+    match &output[0] {
+        IrEvent::TableChunk(chunk) => {
+            assert_eq!(
+                chunk
+                    .header
+                    .iter()
+                    .map(|span| spans_chars(std::slice::from_ref(span)))
+                    .collect::<Vec<_>>(),
+                vec!["a", "b"]
+            );
+            assert_eq!(chunk.align, vec![Align::None, Align::Center]);
+            assert_eq!(chunk.rows.len(), 2);
+            assert_eq!(
+                chunk.rows[0]
+                    .iter()
+                    .map(|span| spans_chars(std::slice::from_ref(span)))
+                    .collect::<Vec<_>>(),
+                vec!["1", "2"]
+            );
+            assert_eq!(
+                chunk.annotations.get("table_outer_pipes"),
+                Some(&AnnotationValue::Bool(true))
+            );
+            assert!(!chunk.annotations.contains_key("original_table_lines"));
+        }
+        other => panic!("expected table chunk, got {other:?}"),
+    }
+    let mut validator = TableChunkValidator::new();
+    for event in &output {
+        validator.validate(event).expect("valid chunk protocol");
+    }
+    validator.finish().expect("table closed");
+    let haystack: String = output.iter().map(event_chars).collect();
+    let needle = expected_chars(text, &output);
     assert!(
         is_subsequence(&needle, &haystack),
         "needle={needle} haystack={haystack}"
@@ -354,10 +419,7 @@ fn blank_line_separates_two_detected_tables() {
     }
     validator.finish().expect("tables closed");
     let haystack: String = output.iter().map(event_chars).collect();
-    let needle: String = format!("{first}{second}")
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
+    let needle = expected_chars(&format!("{first}{second}"), &output);
     assert!(
         is_subsequence(&needle, &haystack),
         "needle={needle} haystack={haystack}"
@@ -681,7 +743,7 @@ proptest! {
         let text: String = chars.into_iter().collect();
         let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
         let haystack: String = output.iter().map(event_chars).collect();
-        let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let needle = expected_chars(&text, &output);
         prop_assert!(
             is_subsequence(&needle, &haystack),
             "needle={needle} haystack={haystack}"
@@ -703,7 +765,7 @@ proptest! {
         let text: String = chars.into_iter().collect();
         let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
         let haystack: String = output.iter().map(event_chars).collect();
-        let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let needle = expected_chars(&text, &output);
         prop_assert!(
             is_subsequence(&needle, &haystack),
             "needle={needle} haystack={haystack}"
@@ -724,7 +786,7 @@ proptest! {
         let text = format!("h1|h2|h3\n{body}\n1|2|3\n4|5|6");
         let output = collected(stream(vec![raw(&text)]), DetectMode::Auto);
         let haystack: String = output.iter().map(event_chars).collect();
-        let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let needle = expected_chars(&text, &output);
         prop_assert!(
             is_subsequence(&needle, &haystack),
             "needle={needle} haystack={haystack}"

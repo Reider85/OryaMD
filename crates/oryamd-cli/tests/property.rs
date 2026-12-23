@@ -14,7 +14,7 @@ use oryamd_detect::analyze;
 use proptest::prelude::*;
 
 const MAX_DOC_BYTES: usize = 16 * 1024;
-const TABLE_LINE_KEY: &str = "original_table_lines";
+const TABLE_DELIMITER_KEY: &str = "table_delimiter";
 
 #[derive(Clone, Debug)]
 struct Generated {
@@ -181,7 +181,7 @@ fn add_annotations(annotations: &Annotations, out: &mut BTreeMap<char, usize>) {
     for (key, value) in annotations {
         if key != ANNOTATION_ORIGINAL_MARKER
             && key != ANNOTATION_SOURCE_SYNTAX
-            && key != TABLE_LINE_KEY
+            && key != TABLE_DELIMITER_KEY
         {
             continue;
         }
@@ -350,7 +350,9 @@ fn arb_txt_document() -> impl Strategy<Value = Generated> {
             } else {
                 body.clone()
             };
-            order.extend(non_ws(&body));
+            // Pipe characters in generated bodies may become structural table
+            // delimiters; cell text and compact metadata are checked instead.
+            order.extend(non_ws(&body).into_iter().filter(|ch| *ch != '|'));
             match kind {
                 0 => text.push_str(&body),
                 1 => {

@@ -1,21 +1,34 @@
 //! Internal tier 0/1 table detector over delimiter-separated text lines.
 //!
 //! Candidate lines are found with `memchr3` over `|`, `\t` and `;`; a candidate
-//! needs at least two unescaped delimiters, so `\|` does not count for `|`.
+//! needs at least three cells (or two when framed by outer `|` pipes), so `\|`
+//! does not count as a delimiter. Outer pipe framing (`| a | b |`) is stripped
+//! before splitting so that the framing pipes never become empty columns.
 //! A table is a run of at least three consecutive, non-empty candidate lines
 //! with the same column count; a blank line or a non-candidate closes the run,
 //! which is why two tables need an intervening paragraph or blank line.
 //!
-//! A pipe separator row such as `| --- | :---: |` is consumed as markup, not
-//! emitted as a data row: its `:`-marks become [`Align`] values and the row is
-//! kept in `source_syntax`. Without a separator the first textual row becomes
-//! the header only when lower rows contain numbers; otherwise the table is
+//! A pipe separator row such as `| --- | :---: |` is consumed as markup only
+//! in row 1 (after a header) or row 0 (headerless); elsewhere it is ordinary
+//! data. Its `:`-marks become [`Align`] values and the row is kept verbatim in
+//! `annotations["source_syntax"]`. Without a separator the first textual row
+//! becomes the header only when numeric/date values occur in at least half of
+//! the data rows of some non-empty header column; otherwise the table is
 //! headerless and carries `has_header = false`. Cell text is split on
 //! unescaped delimiters and trimmed of whitespace; for `|` the backslash of
 //! `\|` is deliberately kept in the cell text so no non-whitespace source
 //! character is lost (§2.5 of the MVP contract). Rows are padded to the table
 //! width and emitted as streamed [`TableChunk`] events that repeat `header`
 //! and `align` and respect `is_first`/`is_last`.
+//!
+//! Structural syntax is recorded once per table as compact O(1) annotations
+//! instead of copying every source line into every chunk:
+//! `table_delimiter` (the delimiter character), `table_outer_pipes` (whether
+//! every row was framed by outer `|`), `table_escaped_pipes` (whether `\|`
+//! occurred) and `table_lines` (number of consumed source lines). Together
+//! with `source_syntax` for the separator row, these describe the delimiter,
+//! framing and escaping policy of the detected syntax without duplicating cell
+//! text.
 //!
 //! Scope is tier 0/1 only: no X-coordinate clustering, no repair of ragged
 //! grids and no `DocProfile`; all evidence is local to the current line window.
@@ -34,50 +47,59 @@ use crate::rules::{
 };
 
 const DELIMITERS: &[u8] = b"|\t;";
-const ORIGINAL_LINES: &str = "original_table_lines";
+const ANNOTATION_TABLE_DELIMITER: &str = "table_delimiter";
+const ANNOTATION_TABLE_OUTER_PIPES: &str = "table_outer_pipes";
+const ANNOTATION_TABLE_ESCAPED_PIPES: &str = "table_escaped_pipes";
+const ANNOTATION_TABLE_LINES: &str = "table_lines";
 
-fn count_unescaped(line: &str, delimiter: u8) -> usize {
-    let bytes = line.as_bytes();
-    let mut count = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if delimiter == b'|'
-            && bytes[index] == b'\\'
-            && index + 1 < bytes.len()
-            && bytes[index + 1] == b'|'
-        {
-            index += 2;
-            continue;
-        }
-        if bytes[index] == delimiter {
-            count += 1;
-        }
-        index += 1;
+#[derive(Clone, Debug)]
+struct ParsedRow<'a> {
+    cells: Vec<String>,
+    outer_pipes: bool,
+    escaped_pipes: usize,
+    raw: &'a str,
+}
+
+fn ends_with_unescaped_pipe(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.last() != Some(&b'|') {
+        return false;
     }
-    count
+    let mut backslashes = 0usize;
+    let mut index = bytes.len() - 1;
+    while index > 0 && bytes[index - 1] == b'\\' {
+        backslashes += 1;
+        index -= 1;
+    }
+    backslashes % 2 == 0
 }
 
-pub(crate) fn is_table_candidate(line: &str) -> bool {
-    delimiter_for(line).is_some()
-}
-
-fn delimiter_for(line: &str) -> Option<u8> {
-    memchr3(b'|', b'\t', b';', line.as_bytes())?;
-    DELIMITERS
-        .iter()
-        .copied()
-        .find(|delimiter| count_unescaped(line, *delimiter) >= 2)
-}
-
-fn split_cells(line: &str, delimiter: u8) -> Vec<String> {
+/// Splits a line on unescaped delimiters and returns the number of `\|` escapes.
+///
+/// Policy: `\|` is retained verbatim in the cell text (both `\` and `|`), so
+/// the escape is documented in the IR and no source character is dropped.
+/// Backslash runs follow the same parity rule as outer-pipe framing: an even
+/// number of backslashes before `|` leaves the pipe unescaped.
+fn split_cells(line: &str, delimiter: u8) -> (Vec<String>, usize) {
     let mut cells = Vec::new();
     let mut current = String::new();
+    let mut escaped = 0usize;
     let mut chars = line.chars().peekable();
     while let Some(ch) = chars.next() {
-        if delimiter == b'|' && ch == '\\' && chars.peek() == Some(&'|') {
-            current.push('\\');
-            if let Some(next) = chars.next() {
-                current.push(next);
+        if delimiter == b'|' && ch == '\\' {
+            let mut run = 1usize;
+            while chars.peek() == Some(&'\\') {
+                chars.next();
+                run += 1;
+            }
+            for _ in 0..run {
+                current.push('\\');
+            }
+            if run % 2 == 1 && chars.peek() == Some(&'|') {
+                if let Some(pipe) = chars.next() {
+                    current.push(pipe);
+                }
+                escaped += 1;
             }
         } else if (ch as u32) == u32::from(delimiter) {
             cells.push(current.trim().to_owned());
@@ -87,34 +109,65 @@ fn split_cells(line: &str, delimiter: u8) -> Vec<String> {
         }
     }
     cells.push(current.trim().to_owned());
-    cells
+    (cells, escaped)
 }
 
-fn spans_bytes(spans: &[Span]) -> usize {
-    spans
-        .iter()
-        .map(|span| match span {
-            Span::Text(text) | Span::Code(text) => text.len(),
-            _ => 0,
-        })
-        .sum()
+fn parse_row<'a>(line: &'a str, delimiter: u8) -> ParsedRow<'a> {
+    let raw = line.trim();
+    let outer_pipes = delimiter == b'|'
+        && raw.starts_with('|')
+        && raw.len() >= 2
+        && ends_with_unescaped_pipe(raw);
+    let body = if outer_pipes {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    let (cells, escaped_pipes) = split_cells(body, delimiter);
+    ParsedRow {
+        cells,
+        outer_pipes,
+        escaped_pipes,
+        raw,
+    }
 }
 
-fn fit_cells(mut cells: Vec<String>, width: usize) -> Vec<Span> {
-    cells.resize(width, String::new());
-    cells.truncate(width);
-    cells.into_iter().map(Span::Text).collect()
+fn is_candidate(row: &ParsedRow<'_>, delimiter: u8) -> bool {
+    let min_cells = if delimiter == b'|' && row.outer_pipes {
+        2
+    } else {
+        3
+    };
+    row.cells.len() >= min_cells
 }
 
-fn separator_aligns(line: &str, delimiter: u8) -> Option<Vec<Align>> {
-    let cells = split_cells(line, delimiter);
-    if cells.len() < 3 {
+pub(crate) fn is_table_candidate(line: &str) -> bool {
+    delimiter_for(line).is_some()
+}
+
+fn delimiter_for(line: &str) -> Option<u8> {
+    memchr3(b'|', b'\t', b';', line.as_bytes())?;
+    DELIMITERS.iter().copied().find(|&delimiter| {
+        let row = parse_row(line, delimiter);
+        is_candidate(&row, delimiter)
+    })
+}
+
+fn fit_cells(cells: &[String], width: usize) -> Vec<Span> {
+    (0..width)
+        .map(|index| Span::Text(cells.get(index).cloned().unwrap_or_default()))
+        .collect()
+}
+
+fn separator_aligns(cells: &[String]) -> Option<Vec<Align>> {
+    if cells.is_empty() {
         return None;
     }
     let mut aligns = Vec::with_capacity(cells.len());
     for cell in cells {
         let trimmed = cell.trim();
-        let core = trimmed.trim_start_matches(':').trim_end_matches(':');
+        let core = trimmed.strip_prefix(':').unwrap_or(trimmed);
+        let core = core.strip_suffix(':').unwrap_or(core);
         if core.len() < 3 || !core.bytes().all(|byte| byte == b'-') {
             return None;
         }
@@ -130,22 +183,65 @@ fn separator_aligns(line: &str, delimiter: u8) -> Option<Vec<Align>> {
     Some(aligns)
 }
 
-fn textual(line: &str, delimiter: u8) -> bool {
-    let cells = split_cells(line, delimiter);
-    !cells.is_empty()
-        && cells
-            .iter()
-            .any(|cell| cell.chars().any(char::is_alphabetic))
-        && cells
-            .iter()
-            .all(|cell| !cell.chars().all(|ch| ch.is_ascii_digit()))
+fn is_numeric_or_date(cell: &str) -> bool {
+    let value = cell.trim();
+    if value.is_empty() {
+        return false;
+    }
+    for separator in ['-', '/', '.'] {
+        let parts: Vec<&str> = value.split(separator).collect();
+        if parts.len() == 3
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    let unsigned = value
+        .strip_prefix('+')
+        .or_else(|| value.strip_prefix('-'))
+        .unwrap_or(value);
+    let mut digits = 0usize;
+    let mut separators = 0usize;
+    for byte in unsigned.bytes() {
+        match byte {
+            b'0'..=b'9' => digits += 1,
+            b'.' | b',' => separators += 1,
+            _ => return false,
+        }
+    }
+    digits > 0 && separators <= 1
 }
 
-fn numeric_below(lines: &[String], delimiter: u8) -> bool {
-    lines.iter().any(|line| {
-        split_cells(line, delimiter)
-            .iter()
-            .any(|cell| cell.chars().any(|ch| ch.is_ascii_digit()))
+fn textual(cells: &[String]) -> bool {
+    let non_empty: Vec<&str> = cells
+        .iter()
+        .map(|cell| cell.trim())
+        .filter(|cell| !cell.is_empty())
+        .collect();
+    non_empty
+        .iter()
+        .any(|cell| cell.chars().any(char::is_alphabetic))
+        && !non_empty.iter().all(|cell| is_numeric_or_date(cell))
+}
+
+fn numeric_below(header: &[String], data: &[ParsedRow<'_>]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let threshold = data.len().div_ceil(2);
+    (0..header.len()).any(|column| {
+        !header[column].trim().is_empty()
+            && data
+                .iter()
+                .filter(|row| {
+                    row.cells
+                        .get(column)
+                        .is_some_and(|cell| is_numeric_or_date(cell))
+                })
+                .count()
+                >= threshold
     })
 }
 
@@ -157,19 +253,24 @@ pub(crate) fn detect(
 ) -> Option<Detection> {
     let first = lines.first()?;
     let delimiter = delimiter_for(first)?;
-    let width = count_unescaped(first, delimiter) + 1;
+    let mut parsed: Vec<ParsedRow<'_>> = Vec::with_capacity(lines.len());
+    parsed.push(parse_row(first, delimiter));
+    let width = parsed[0].cells.len();
     if width > MAX_COLUMNS {
         return None;
     }
-    let mut end = 1usize;
-    while end < lines.len() && count_unescaped(&lines[end], delimiter) + 1 == width {
-        end += 1;
+    while parsed.len() < lines.len() {
+        let row = parse_row(&lines[parsed.len()], delimiter);
+        if !is_candidate(&row, delimiter) || row.cells.len() != width {
+            break;
+        }
+        parsed.push(row);
     }
-    if end < 3 {
+    if parsed.len() < 3 {
         return None;
     }
     build(
-        &lines[..end],
+        &parsed,
         delimiter,
         width,
         chunk_rows.max(1),
@@ -179,49 +280,51 @@ pub(crate) fn detect(
 }
 
 fn build(
-    run: &[String],
+    run: &[ParsedRow<'_>],
     delimiter: u8,
     width: usize,
     chunk_rows: usize,
     chunk_bytes: usize,
     table_id: &mut u64,
 ) -> Option<Detection> {
-    let separator = run
-        .iter()
-        .position(|line| separator_aligns(line, delimiter).is_some_and(|a| a.len() == width));
-
-    let (header, data_lines, has_header, syntax, align) = if let Some(index) = separator {
-        let header = index.checked_sub(1).map(|header| run[header].clone());
-        let data: Vec<String> = run
-            .iter()
-            .enumerate()
-            .filter(|(position, _)| {
-                Some(*position) != Some(index) && Some(*position) != index.checked_sub(1)
-            })
-            .map(|(_, line)| line.clone())
-            .collect();
-        let aligns = separator_aligns(&run[index], delimiter).unwrap_or_default();
-        let has_header = header.is_some();
-        (header, data, has_header, Some(run[index].clone()), aligns)
+    let separator: Option<usize> = if run.len() >= 2
+        && separator_aligns(&run[1].cells).is_some_and(|aligns| aligns.len() == width)
+    {
+        Some(1)
+    } else if separator_aligns(&run[0].cells).is_some_and(|aligns| aligns.len() == width) {
+        Some(0)
     } else {
-        let header = textual(&run[0], delimiter).then(|| run[0].clone());
-        let has_header = header.is_some() && numeric_below(&run[1..], delimiter);
-        let header = header.filter(|_| has_header);
-        let data = if has_header {
-            run[1..].to_vec()
-        } else {
-            run.to_vec()
-        };
-        (header, data, has_header, None, vec![Align::None; width])
+        None
+    };
+
+    let (header, data, has_header, syntax, align) = match separator {
+        Some(1) => {
+            let header = Some(run[0].cells.clone());
+            let data: Vec<Vec<String>> = run[2..].iter().map(|row| row.cells.clone()).collect();
+            let aligns = separator_aligns(&run[1].cells).unwrap_or_default();
+            (header, data, true, Some(run[1].raw.to_owned()), aligns)
+        }
+        Some(0) => {
+            let data: Vec<Vec<String>> = run[1..].iter().map(|row| row.cells.clone()).collect();
+            let aligns = separator_aligns(&run[0].cells).unwrap_or_default();
+            (None, data, false, Some(run[0].raw.to_owned()), aligns)
+        }
+        None => {
+            let has_header = textual(&run[0].cells) && numeric_below(&run[0].cells, &run[1..]);
+            let header = has_header.then(|| run[0].cells.clone());
+            let data: Vec<Vec<String>> = (if has_header { &run[1..] } else { run })
+                .iter()
+                .map(|row| row.cells.clone())
+                .collect();
+            (header, data, has_header, None, vec![Align::None; width])
+        }
+        Some(_) => unreachable!("separator is only accepted at row 0 or 1"),
     };
 
     let header_spans = header
-        .map(|line| fit_cells(split_cells(&line, delimiter), width))
+        .map(|cells| fit_cells(&cells, width))
         .unwrap_or_default();
-    let rows: Vec<Vec<Span>> = data_lines
-        .iter()
-        .map(|line| fit_cells(split_cells(line, delimiter), width))
-        .collect();
+    let rows: Vec<Vec<Span>> = data.iter().map(|cells| fit_cells(cells, width)).collect();
     let extra_rows = rows.len().saturating_sub(1).min(20) as f64;
     let confidence = (TABLE_CONFIDENCE
         + if separator.is_some() {
@@ -258,12 +361,20 @@ fn build(
         );
     }
     annotations.insert(
-        ORIGINAL_LINES.to_owned(),
-        AnnotationValue::List(
-            run.iter()
-                .map(|line| AnnotationValue::Str(line.clone()))
-                .collect(),
-        ),
+        ANNOTATION_TABLE_DELIMITER.to_owned(),
+        AnnotationValue::Str(String::from(delimiter as char)),
+    );
+    annotations.insert(
+        ANNOTATION_TABLE_OUTER_PIPES.to_owned(),
+        AnnotationValue::Bool(run.iter().all(|row| row.outer_pipes)),
+    );
+    annotations.insert(
+        ANNOTATION_TABLE_ESCAPED_PIPES.to_owned(),
+        AnnotationValue::Bool(run.iter().any(|row| row.escaped_pipes > 0)),
+    );
+    annotations.insert(
+        ANNOTATION_TABLE_LINES.to_owned(),
+        AnnotationValue::Int(run.len() as i64),
     );
 
     let id = *table_id;
@@ -305,9 +416,20 @@ fn build(
     Some(detection(events, run.len()))
 }
 
+fn spans_bytes(spans: &[Span]) -> usize {
+    spans
+        .iter()
+        .map(|span| match span {
+            Span::Text(text) | Span::Code(text) => text.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oryamd_core::{TableChunkValidator, ANNOTATION_CONFIDENCE, ANNOTATION_RULE};
 
     fn lines(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -322,6 +444,21 @@ mod tests {
                 other => panic!("expected chunk, got {other:?}"),
             })
             .collect()
+    }
+
+    fn validate_detection(detection: &Detection) {
+        let mut validator = TableChunkValidator::new();
+        for event in &detection.events {
+            validator.validate(event).expect("valid chunk protocol");
+        }
+        validator.finish().expect("table closed");
+    }
+
+    fn cell_text(span: &Span) -> &str {
+        match span {
+            Span::Text(text) | Span::Code(text) => text.as_str(),
+            _ => panic!("expected text span"),
+        }
     }
 
     #[test]
@@ -342,10 +479,7 @@ mod tests {
         assert_eq!(chunks[0].align[2], Align::Center);
         assert_eq!(found.consumed, 4);
         assert_eq!(id, 1);
-        let confidence = match chunks[0]
-            .annotations
-            .get(oryamd_core::ANNOTATION_CONFIDENCE)
-        {
+        let confidence = match chunks[0].annotations.get(ANNOTATION_CONFIDENCE) {
             Some(AnnotationValue::Float(value)) => *value,
             _ => 0.0,
         };
@@ -354,6 +488,55 @@ mod tests {
             chunks[0].annotations.get(ANNOTATION_SOURCE_SYNTAX),
             Some(&AnnotationValue::Str("--- | --- | :---:".into()))
         );
+        validate_detection(&found);
+    }
+
+    #[test]
+    fn outer_pipes_do_not_create_empty_columns() {
+        let input = lines(&["| a | b |", "| --- | :---: |", "| 1 | 2 |", "| 3 | 4 |"]);
+        let mut id = 0;
+        let found = detect(&input, 4096, 1024 * 1024, &mut id).expect("2-column table");
+        let chunks = table_events(&found);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].header.len(), 2);
+        assert_eq!(
+            chunks[0].header.iter().map(cell_text).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(chunks[0].align, vec![Align::None, Align::Center]);
+        assert_eq!(chunks[0].rows.len(), 2);
+        assert_eq!(
+            chunks[0].rows[0].iter().map(cell_text).collect::<Vec<_>>(),
+            vec!["1", "2"]
+        );
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_SOURCE_SYNTAX),
+            Some(&AnnotationValue::Str("| --- | :---: |".into()))
+        );
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_TABLE_OUTER_PIPES),
+            Some(&AnnotationValue::Bool(true))
+        );
+        validate_detection(&found);
+    }
+
+    #[test]
+    fn outer_pipes_without_separator_infer_header() {
+        let input = lines(&["| Name | Age |", "| Alice | 30 |", "| Bob | 25 |"]);
+        let mut id = 0;
+        let found = detect(&input, 4096, 1024 * 1024, &mut id).expect("header inferred");
+        let chunks = table_events(&found);
+        assert_eq!(
+            chunks[0].header.iter().map(cell_text).collect::<Vec<_>>(),
+            vec!["Name", "Age"]
+        );
+        assert_eq!(chunks[0].rows.len(), 2);
+        assert!(!chunks[0].annotations.contains_key(ANNOTATION_HAS_HEADER));
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_RULE),
+            Some(&AnnotationValue::Str(RULE_TABLE_CONSISTENT.into()))
+        );
+        validate_detection(&found);
     }
 
     #[test]
@@ -367,6 +550,11 @@ mod tests {
             let found = detect(&input, 4096, 1024 * 1024, &mut id).expect("table");
             let chunks = table_events(&found);
             assert_eq!(chunks[0].rows.len(), 2);
+            assert_eq!(
+                chunks[0].annotations.get(ANNOTATION_TABLE_DELIMITER),
+                Some(&AnnotationValue::Str(delimiter.into()))
+            );
+            validate_detection(&found);
         }
     }
 
@@ -381,6 +569,7 @@ mod tests {
         let chunks = table_events(&found);
         assert_eq!(chunks[0].header.len(), 3);
         assert!(chunks[0].rows.len() >= 2);
+        validate_detection(&found);
     }
 
     #[test]
@@ -388,6 +577,13 @@ mod tests {
         let mut id = 0;
         assert!(detect(&lines(&["a|b", "1|2"]), 4096, 1024 * 1024, &mut id).is_none());
         assert!(detect(&lines(&["a|b", "1|2|3", "c|d"]), 4096, 1024 * 1024, &mut id).is_none());
+        assert!(detect(
+            &lines(&["| a | b |", "| 1 | 2 |"]),
+            4096,
+            1024 * 1024,
+            &mut id
+        )
+        .is_none());
     }
 
     #[test]
@@ -407,9 +603,7 @@ mod tests {
         assert!(!chunks[1].is_first && chunks[1].is_last);
         assert_eq!(chunks[0].header, chunks[1].header);
         assert_eq!(chunks[0].align, chunks[1].align);
-        for chunk in chunks {
-            chunk.validate().expect("valid chunk");
-        }
+        validate_detection(&found);
     }
 
     #[test]
@@ -418,17 +612,31 @@ mod tests {
         let mut id = 0;
         let found = detect(&input, 4096, 1024 * 1024, &mut id).expect("table");
         let chunks = table_events(&found);
-        let first = match &chunks[0].rows[0][0] {
-            Span::Text(text) => text.as_str(),
-            _ => "",
-        };
-        assert_eq!(first, "x\\|y");
+        assert_eq!(cell_text(&chunks[0].rows[0][0]), "x\\|y");
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_TABLE_ESCAPED_PIPES),
+            Some(&AnnotationValue::Bool(true))
+        );
+
+        let framed = lines(&["| a | b |", "| --- | --- |", "| x\\|y | z |", "| p | q |"]);
+        let mut id = 0;
+        let found = detect(&framed, 4096, 1024 * 1024, &mut id).expect("framed table");
+        let chunks = table_events(&found);
+        assert_eq!(chunks[0].header.len(), 2);
+        assert_eq!(cell_text(&chunks[0].rows[0][0]), "x\\|y");
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_TABLE_ESCAPED_PIPES),
+            Some(&AnnotationValue::Bool(true))
+        );
+        validate_detection(&found);
     }
 
     #[test]
     fn memchr3_is_used_for_signature_detection() {
         assert_eq!(memchr3(b'|', b'\t', b';', b"a|b"), Some(1));
         assert!(is_table_candidate("a|b|c"));
+        assert!(is_table_candidate("| a | b |"));
+        assert!(!is_table_candidate("a|b"));
         assert!(!is_table_candidate("plain text"));
     }
 
@@ -455,8 +663,105 @@ mod tests {
         );
         assert_eq!(chunks[0].rows.len(), 2);
         assert_eq!(
-            chunks[0].annotations.get(oryamd_core::ANNOTATION_RULE),
+            chunks[0].annotations.get(ANNOTATION_RULE),
             Some(&AnnotationValue::Str(RULE_TABLE_SEPARATOR.into()))
+        );
+        validate_detection(&found);
+    }
+
+    #[test]
+    fn separator_is_recognized_only_in_row_0_or_1() {
+        let headerless = lines(&["| --- | :---: |", "| 1 | 2 |", "| 3 | 4 |"]);
+        let mut id = 0;
+        let found = detect(&headerless, 4096, 1024 * 1024, &mut id).expect("headerless table");
+        let chunks = table_events(&found);
+        assert!(chunks[0].header.is_empty());
+        assert_eq!(chunks[0].align, vec![Align::None, Align::Center]);
+        assert_eq!(chunks[0].rows.len(), 2);
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_HAS_HEADER),
+            Some(&AnnotationValue::Bool(false))
+        );
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_SOURCE_SYNTAX),
+            Some(&AnnotationValue::Str("| --- | :---: |".into()))
+        );
+        validate_detection(&found);
+
+        let misplaced = lines(&["a|b|c", "1|2|3", "---|---|---", "4|5|6"]);
+        let mut id = 0;
+        let found = detect(&misplaced, 4096, 1024 * 1024, &mut id).expect("consistent table");
+        let chunks = table_events(&found);
+        assert!(!chunks[0].annotations.contains_key(ANNOTATION_SOURCE_SYNTAX));
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_RULE),
+            Some(&AnnotationValue::Str(RULE_TABLE_CONSISTENT.into()))
+        );
+        assert_eq!(
+            chunks[0]
+                .rows
+                .iter()
+                .map(|row| row[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Span::Text("1".into()),
+                Span::Text("---".into()),
+                Span::Text("4".into())
+            ]
+        );
+        validate_detection(&found);
+    }
+
+    #[test]
+    fn separator_requires_three_hyphens_and_edge_colons() {
+        let short = lines(&["a|b|c", "---|--|---", "1|2|3", "4|5|6"]);
+        let mut id = 0;
+        let found = detect(&short, 4096, 1024 * 1024, &mut id).expect("table");
+        assert_eq!(
+            table_events(&found)[0].annotations.get(ANNOTATION_RULE),
+            Some(&AnnotationValue::Str(RULE_TABLE_CONSISTENT.into()))
+        );
+
+        let doubled_colons = lines(&["a|b|c", "::---::|---|:---:", "1|2|3", "4|5|6"]);
+        let mut id = 0;
+        let found = detect(&doubled_colons, 4096, 1024 * 1024, &mut id).expect("table");
+        assert_eq!(
+            table_events(&found)[0].annotations.get(ANNOTATION_RULE),
+            Some(&AnnotationValue::Str(RULE_TABLE_CONSISTENT.into()))
+        );
+    }
+
+    #[test]
+    fn header_heuristic_is_column_aware_and_allows_empty_cells() {
+        let empty_header_cell = lines(&["| | b | c |", "| 1 | 30 | x |", "| 2 | 25 | y |"]);
+        let mut id = 0;
+        let found = detect(&empty_header_cell, 4096, 1024 * 1024, &mut id).expect("header found");
+        let chunks = table_events(&found);
+        assert_eq!(
+            chunks[0].header.iter().map(cell_text).collect::<Vec<_>>(),
+            vec!["", "b", "c"]
+        );
+        assert_eq!(chunks[0].rows.len(), 2);
+
+        let dates = lines(&[
+            "| Name | Date |",
+            "| Alice | 2024-01-31 |",
+            "| Bob | 31.12.2024 |",
+        ]);
+        let mut id = 0;
+        let found = detect(&dates, 4096, 1024 * 1024, &mut id).expect("header found");
+        assert_eq!(table_events(&found)[0].header.len(), 2);
+
+        let numbers_in_other_columns =
+            lines(&["| Name | | |", "| Alice | 30 | 40 |", "| Bob | 25 | 35 |"]);
+        let mut id = 0;
+        let found = detect(&numbers_in_other_columns, 4096, 1024 * 1024, &mut id).expect("table");
+        let chunks = table_events(&found);
+        assert!(chunks[0].header.is_empty());
+        assert_eq!(chunks[0].rows.len(), 3);
+        assert_eq!(
+            chunks[0].annotations.get(ANNOTATION_HAS_HEADER),
+            Some(&AnnotationValue::Bool(false))
         );
     }
 
@@ -473,9 +778,59 @@ mod tests {
             Some(&AnnotationValue::Bool(false))
         );
         assert_eq!(
-            chunks[0].annotations.get(oryamd_core::ANNOTATION_RULE),
+            chunks[0].annotations.get(ANNOTATION_RULE),
             Some(&AnnotationValue::Str(RULE_TABLE_CONSISTENT.into()))
         );
+        validate_detection(&found);
+    }
+
+    #[test]
+    fn chunks_carry_compact_metadata_instead_of_all_lines() {
+        let input = lines(&[
+            "| Name | Age |",
+            "| --- | ---: |",
+            "| Alice | 30 |",
+            "| Bob | 25 |",
+            "| Eve | 40 |",
+            "| Dan | 35 |",
+        ]);
+        let mut id = 0;
+        let found = detect(&input, 1, 1024 * 1024, &mut id).expect("table");
+        let chunks = table_events(&found);
+        assert_eq!(chunks.len(), 4);
+        for chunk in chunks {
+            assert!(!chunk.annotations.contains_key("original_table_lines"));
+            assert_eq!(
+                chunk.annotations.get(ANNOTATION_TABLE_DELIMITER),
+                Some(&AnnotationValue::Str("|".into()))
+            );
+            assert_eq!(
+                chunk.annotations.get(ANNOTATION_TABLE_OUTER_PIPES),
+                Some(&AnnotationValue::Bool(true))
+            );
+            assert_eq!(
+                chunk.annotations.get(ANNOTATION_TABLE_ESCAPED_PIPES),
+                Some(&AnnotationValue::Bool(false))
+            );
+            assert_eq!(
+                chunk.annotations.get(ANNOTATION_TABLE_LINES),
+                Some(&AnnotationValue::Int(6))
+            );
+            assert_eq!(
+                chunk.annotations.get(ANNOTATION_SOURCE_SYNTAX),
+                Some(&AnnotationValue::Str("| --- | ---: |".into()))
+            );
+            let annotation_bytes: usize = chunk
+                .annotations
+                .iter()
+                .map(|(key, value)| key.len() + format!("{value:?}").len())
+                .sum();
+            assert!(
+                annotation_bytes < 200,
+                "annotations grew with table: {annotation_bytes}"
+            );
+        }
+        validate_detection(&found);
     }
 
     #[test]
@@ -488,7 +843,7 @@ mod tests {
             let mut id = 0;
             let found = detect(&input, 4096, 1024 * 1024, &mut id).expect("table");
             for chunk in table_events(&found) {
-                let confidence = match chunk.annotations.get(oryamd_core::ANNOTATION_CONFIDENCE) {
+                let confidence = match chunk.annotations.get(ANNOTATION_CONFIDENCE) {
                     Some(AnnotationValue::Float(value)) => *value,
                     other => panic!("missing confidence: {other:?}"),
                 };
