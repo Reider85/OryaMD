@@ -39,6 +39,23 @@ const HTML_READ_CHUNK_BYTES: usize = 32 * 1024;
 /// `<code>`; the nested `<code>` takes precedence over `<pre>`. `<code>` outside
 /// `<pre>` produces a `Span::Code` that preserves internal whitespace.
 ///
+/// Element nesting is bounded by `MAX_STACK_DEPTH` (256 open frames): deeper
+/// tags are never pushed onto the stack, so the stack cannot grow without
+/// limit. Their text is routed by `push_text` to the nearest span/code
+/// receiver that is still on the stack, which keeps every character (§2.5);
+/// the end tag of a dropped frame is accounted for by an internal counter so
+/// that it cannot close a real frame early. Raw elements (`script`, `style`,
+/// `title`, `textarea`) keep their raw tokenizer state even when dropped, and
+/// their characters are suppressed exactly like a skipped frame would. The
+/// depth overflow is reported as one aggregated WARN per decode.
+///
+/// Void elements (`img`, `hr`, `br`, `input`, `meta`, ...) never push a frame.
+/// When a CSS selector matches one, the element itself is emitted and the
+/// selection ends immediately afterwards: a void element has no subtree whose
+/// end tag could clear `selection_root`, so without this rule the selection
+/// would stay active and swallow the rest of the document. A void element met
+/// *inside* an already active selection does not close that selection.
+///
 /// Tables follow the GFM-compatible header policy: the first `<tr>` is always
 /// the header, regardless of `<thead>` or `<th>`. The canonical column width is
 /// the effective `colspan` sum of that first row; `align` is repeated with the
@@ -421,6 +438,12 @@ impl Warnings {
 struct ParserState {
     events: VecDeque<Result<IrEvent, DecodeError>>,
     stack: Vec<Frame>,
+    /// Open elements dropped by `MAX_STACK_DEPTH` whose end tags are still
+    /// expected. Names above the limit are not tracked to keep memory bounded.
+    suppressed: usize,
+    /// Raw element dropped by `MAX_STACK_DEPTH`; its characters are suppressed
+    /// until the matching end tag arrives.
+    raw_suppressed: Option<String>,
     loose: Vec<Span>,
     table: Option<TableState>,
     selector: Option<Selector>,
@@ -437,6 +460,8 @@ impl ParserState {
         Self {
             events: VecDeque::new(),
             stack: Vec::new(),
+            suppressed: 0,
+            raw_suppressed: None,
             loose: Vec::new(),
             table: None,
             selector,
@@ -483,32 +508,95 @@ impl ParserState {
         TokenSinkResult::Continue
     }
 
+    /// Starts a selection on `name` when a selector is configured and no
+    /// selection is active yet. Returns `true` when this element itself
+    /// started the selection.
+    fn match_selector(&mut self, name: &str, attrs: &[(String, String)]) -> bool {
+        if self.selection_root.is_some() {
+            return false;
+        }
+        let matched = self
+            .selector
+            .as_ref()
+            .is_some_and(|selector| selector.matches(name, attrs));
+        if !matched {
+            return false;
+        }
+        self.selection_root = Some(self.stack.len());
+        self.matched_any = true;
+        true
+    }
+
+    /// Handles a void element. It never pushes a frame, so a selection that
+    /// starts on it has no subtree whose end tag could clear `selection_root`:
+    /// the element is emitted (when selected) and the selection ends right
+    /// after, so the rest of the document is not swallowed. A void element
+    /// inside an already active selection leaves that selection open.
+    fn start_void(&mut self, name: &str, attrs: &[(String, String)]) -> TokenSinkResult<()> {
+        let matched_here = self.match_selector(name, attrs);
+        if self.in_pre_code() {
+            // Descendants of `<pre>` are text only: `<br>` becomes a line
+            // break, other void elements are ignored so the code stays intact.
+            if name == "br" {
+                self.push_text("\n", true);
+            }
+            if matched_here {
+                self.selection_root = None;
+            }
+            return TokenSinkResult::Continue;
+        }
+        if is_block_tag(name) {
+            self.flush_loose();
+        }
+        match name {
+            "br" => self.push_text("\n", true),
+            "hr" => self.emit_block(Block::new(BlockKind::Rule, SourceKind::Native)),
+            "img" => {
+                let src = attr(attrs, "src").unwrap_or("").to_owned();
+                let alt = attr(attrs, "alt").unwrap_or("").to_owned();
+                self.emit_block(Block::new(
+                    BlockKind::Image { src, alt },
+                    SourceKind::Native,
+                ));
+            }
+            _ => {}
+        }
+        if matched_here {
+            self.selection_root = None;
+        }
+        TokenSinkResult::Continue
+    }
+
     fn start(
         &mut self,
         name: &str,
         attrs: &[(String, String)],
         self_closing: bool,
     ) -> TokenSinkResult<()> {
-        let depth = self.stack.len();
-        if depth >= MAX_STACK_DEPTH {
+        if is_void(name) {
+            return self.start_void(name, attrs);
+        }
+        if self.stack.len() >= MAX_STACK_DEPTH {
+            // `MAX_STACK_DEPTH` is a hard memory bound: deeper elements never
+            // push a frame. Their text still reaches the nearest span/code
+            // receiver chosen by `push_text`, so no character is lost, and
+            // `suppressed` accounts for the end tag owed to this frame so it
+            // cannot close a real frame early.
             self.warnings.depth_overflow += 1;
-            self.stack.push(Frame {
-                name: name.to_owned(),
-                kind: FrameKind::Opaque,
-            });
+            if let Some(kind) = raw_kind(name) {
+                // Raw content is not parsed as markup; `push_text` drops its
+                // characters until `end` sees the matching end tag, exactly
+                // like a `FrameKind::Skip` frame would.
+                self.raw_suppressed = Some(name.to_owned());
+                return TokenSinkResult::RawData(kind);
+            }
+            if !self_closing {
+                self.suppressed += 1;
+            }
             return TokenSinkResult::Continue;
         }
 
-        if self.selector.is_some()
-            && self.selection_root.is_none()
-            && self
-                .selector
-                .as_ref()
-                .is_some_and(|selector| selector.matches(name, attrs))
-        {
-            self.selection_root = Some(depth);
-            self.matched_any = true;
-        }
+        self.match_selector(name, attrs);
         let active = self.selector.is_none() || self.selection_root.is_some();
         if !active {
             self.stack.push(Frame {
@@ -741,19 +829,9 @@ impl ParserState {
                 );
                 pushed = true;
             }
-            "script" => {
+            "script" | "style" | "title" | "textarea" => {
                 self.push(name, FrameKind::Skip);
-                raw_state = Some(RawKind::ScriptData);
-                pushed = true;
-            }
-            "style" => {
-                self.push(name, FrameKind::Skip);
-                raw_state = Some(RawKind::Rawtext);
-                pushed = true;
-            }
-            "title" | "textarea" => {
-                self.push(name, FrameKind::Skip);
-                raw_state = Some(RawKind::Rcdata);
+                raw_state = raw_kind(name);
                 pushed = true;
             }
             "head" => {
@@ -775,6 +853,20 @@ impl ParserState {
     }
 
     fn end(&mut self, name: &str) {
+        if self.raw_suppressed.as_deref() == Some(name) {
+            // While the tokenizer is in a raw state it only ever emits the
+            // matching end tag, so this closes the dropped raw element.
+            self.raw_suppressed = None;
+            return;
+        }
+        if self.suppressed > 0 {
+            // This end tag closes an element dropped by `MAX_STACK_DEPTH`.
+            // Its name is not tracked (that would defeat the memory bound), so
+            // malformed input may close a real frame one tag early; text is
+            // never lost either way.
+            self.suppressed -= 1;
+            return;
+        }
         let Some(position) = self.stack.iter().rposition(|frame| frame.name == name) else {
             self.warnings.unmatched_end += 1;
             return;
@@ -1172,6 +1264,7 @@ impl ParserState {
 
     fn push_text(&mut self, text: &str, raw: bool) {
         if !self.is_selected()
+            || self.raw_suppressed.is_some()
             || self
                 .stack
                 .iter()
@@ -1460,6 +1553,37 @@ fn normalize_text(text: &str) -> String {
         }
     }
     out
+}
+
+/// HTML void elements: they have no end tag and never push a frame.
+fn is_void(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+/// Tokenizer raw-data state for elements whose raw text is not markup.
+fn raw_kind(name: &str) -> Option<RawKind> {
+    match name {
+        "script" => Some(RawKind::ScriptData),
+        "style" => Some(RawKind::Rawtext),
+        "title" | "textarea" => Some(RawKind::Rcdata),
+        _ => None,
+    }
 }
 
 fn is_block_tag(name: &str) -> bool {
@@ -2410,6 +2534,144 @@ mod tests {
         assert!(decode_html_with("<p>x</p>", &cfg)
             .expect("decode")
             .is_empty());
+    }
+
+    #[test]
+    fn deep_nesting_is_bounded_and_keeps_text() {
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = WarnCounter(Arc::clone(&warnings));
+        let events = tracing::subscriber::with_default(subscriber, || {
+            let cfg = DecodeCfg::default();
+            let state = ParserState::new(None, cfg.table_chunk_rows, cfg.table_chunk_bytes);
+            let sink = HtmlSink {
+                state: std::cell::RefCell::new(state),
+            };
+            let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+            let queue = BufferQueue::default();
+
+            queue.push_back(StrTendril::from_slice(&"<div>".repeat(1000)));
+            let _ = tokenizer.feed(&queue);
+            {
+                let state = tokenizer.sink.state.borrow();
+                assert_eq!(
+                    state.stack.len(),
+                    MAX_STACK_DEPTH,
+                    "stack must not exceed the depth limit"
+                );
+                assert_eq!(state.warnings.depth_overflow, 1000 - MAX_STACK_DEPTH);
+                assert_eq!(state.suppressed, 1000 - MAX_STACK_DEPTH);
+            }
+
+            let tail = format!("keep me{}", "</div>".repeat(1000));
+            queue.push_back(StrTendril::from_slice(&tail));
+            let _ = tokenizer.feed(&queue);
+            {
+                let state = tokenizer.sink.state.borrow();
+                assert_eq!(state.stack.len(), 0, "all frames must close");
+                assert_eq!(state.suppressed, 0, "dropped frames must close too");
+            }
+            tokenizer.end();
+            let events = std::mem::take(&mut tokenizer.sink.state.borrow_mut().events)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("sync decode");
+            events
+        });
+        assert!(
+            warnings.load(Ordering::SeqCst) >= 1,
+            "depth limit must WARN"
+        );
+        let emitted = blocks(&events);
+        assert_eq!(emitted.len(), 1, "unexpected blocks: {emitted:?}");
+        assert_eq!(
+            emitted[0].kind,
+            BlockKind::Paragraph {
+                spans: vec![Span::Text("keep me".into())],
+            }
+        );
+    }
+
+    #[test]
+    fn raw_element_dropped_by_depth_limit_does_not_leak_content() {
+        let html = format!(
+            "{}<script>hidden</script>keep me{}",
+            "<div>".repeat(1000),
+            "</div>".repeat(1000)
+        );
+        let events = decode_html(&html);
+        let emitted = blocks(&events);
+        assert_eq!(emitted.len(), 1, "unexpected blocks: {emitted:?}");
+        assert_eq!(
+            emitted[0].kind,
+            BlockKind::Paragraph {
+                spans: vec![Span::Text("keep me".into())],
+            }
+        );
+    }
+
+    #[test]
+    fn selector_on_void_elements_ends_the_selection() {
+        for (selector, html, expected) in [
+            (
+                "img",
+                "<p>before</p><img src=\"a.png\" alt=\"pic\"><p>after</p>",
+                BlockKind::Image {
+                    src: "a.png".into(),
+                    alt: "pic".into(),
+                },
+            ),
+            ("hr", "<p>before</p><hr><p>after</p>", BlockKind::Rule),
+            (
+                ".pic",
+                "<img class=\"pic\" src=\"b.png\"><p>after</p>",
+                BlockKind::Image {
+                    src: "b.png".into(),
+                    alt: String::new(),
+                },
+            ),
+            ("#sep", "<hr id=\"sep\"><p>after</p>", BlockKind::Rule),
+        ] {
+            let cfg = DecodeCfg {
+                html_selector: Some(selector.into()),
+                ..DecodeCfg::default()
+            };
+            let events = decode_html_with(html, &cfg).expect("decode");
+            let emitted = blocks(&events);
+            assert_eq!(emitted.len(), 1, "selector {selector}: {emitted:?}");
+            assert_eq!(emitted[0].kind, expected, "selector {selector}");
+            assert_eq!(emitted[0].source, SourceKind::Native);
+        }
+    }
+
+    #[test]
+    fn void_element_inside_an_active_selection_keeps_it_open() {
+        let cfg = DecodeCfg {
+            html_selector: Some(".wrap".into()),
+            ..DecodeCfg::default()
+        };
+        let html = "<div class=\"wrap\"><p>one</p><img src=\"i.png\"><p>two</p></div>";
+        let events = decode_html_with(html, &cfg).expect("decode");
+        let emitted = blocks(&events);
+        assert_eq!(emitted.len(), 3, "unexpected blocks: {emitted:?}");
+        assert_eq!(
+            emitted[0].kind,
+            BlockKind::Paragraph {
+                spans: vec![Span::Text("one".into())],
+            }
+        );
+        assert_eq!(
+            emitted[1].kind,
+            BlockKind::Image {
+                src: "i.png".into(),
+                alt: String::new(),
+            }
+        );
+        assert_eq!(
+            emitted[2].kind,
+            BlockKind::Paragraph {
+                spans: vec![Span::Text("two".into())],
+            }
+        );
     }
 
     #[test]
