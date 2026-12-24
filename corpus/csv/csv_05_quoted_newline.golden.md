@@ -1,5 +1,4 @@
 | name | note |
 | --- | --- |
-| Ann | line one
-line two |
+| Ann | line one<br>line two |
 | Bob | plain |

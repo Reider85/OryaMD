@@ -558,6 +558,7 @@ proptest! {
         let expected = ir_order(&events);
         let output = convert(&doc.bytes, format, DetectMode::Auto, 1);
         let markdown = String::from_utf8(output).expect("markdown is utf8");
+        prop_assert!(!markdown.contains('\r'), "CR leaked into {:?}", markdown);
         prop_assert!(
             subsequence(&expected, &non_ws(&markdown)),
             "expected {:?} in {:?}",
@@ -650,6 +651,37 @@ fn whitespace_only_input_has_no_content() {
         );
         assert!(!text.contains('\r'), "{format:?}: {text:?}");
     }
+}
+
+fn assert_table_lines_consistent(markdown: &str, columns: usize) {
+    let mut checked = 0usize;
+    for line in markdown.lines().filter(|line| line.starts_with('|')) {
+        let pipes = line
+            .char_indices()
+            .filter(|(index, ch)| *ch == '|' && !line[..*index].ends_with('\\'))
+            .count();
+        assert_eq!(pipes, columns + 1, "broken table row: {line:?}");
+        checked += 1;
+    }
+    assert!(checked >= 3, "expected a full table in {markdown:?}");
+}
+
+#[test]
+fn multiline_cells_in_csv_and_html_do_not_break_tables() {
+    let csv = b"name,note\r\nAnn,\"line one\r\nline two\"\r\nBob,plain\r\n";
+    let output = convert(csv, Format::Csv, DetectMode::Auto, 1);
+    let text = String::from_utf8(output).expect("markdown is utf8");
+    assert!(!text.contains('\r'), "{text:?}");
+    assert!(text.contains("| Ann | line one<br>line two |"), "{text:?}");
+    assert!(text.contains("| Bob | plain |"), "{text:?}");
+    assert_table_lines_consistent(&text, 2);
+
+    let html = b"<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>x<br>y</td></tr></table>";
+    let output = convert(html, Format::Html, DetectMode::Auto, 1);
+    let text = String::from_utf8(output).expect("markdown is utf8");
+    assert!(!text.contains('\r'), "{text:?}");
+    assert!(text.contains("| 1 | x<br>y |"), "{text:?}");
+    assert_table_lines_consistent(&text, 2);
 }
 
 #[test]

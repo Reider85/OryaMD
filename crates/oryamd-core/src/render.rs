@@ -12,7 +12,10 @@
 //! Escaping inserts backslashes and never removes source characters: `\\`,
 //! `*`, `_`, `|`, `<` and `>` are escaped in text everywhere, while `#` is
 //! escaped only at the start of a line or cell where it would open an ATX
-//! heading. Inside table cells a `|` in inline code is escaped too.
+//! heading. Inside table cells a `|` in inline code or a link target is
+//! escaped too. All `\r\n` and `\r` line endings are normalized to `\n` in the
+//! output; inside table cells line breaks in spans and link targets become
+//! `<br>` so that each GFM row stays on a single physical line.
 
 use std::io::Write;
 
@@ -120,7 +123,7 @@ impl<W: Write> Renderer<W> {
         if self.pending_separator && !continuation {
             self.line_buf.push('\n');
         }
-        self.line_buf.push_str(&self.event_buf);
+        push_normalized_lf(&self.event_buf, &mut self.line_buf);
         write_all(&mut self.out, &mut self.stats, &self.line_buf)?;
         self.pending_separator = !matches!(&event, IrEvent::TableChunk(chunk) if !chunk.is_last);
         Ok(())
@@ -258,15 +261,15 @@ fn render_block(block: &Block, buf: &mut String) {
         BlockKind::Rule => buf.push_str("---"),
         BlockKind::Image { src, alt } => {
             buf.push_str("![");
-            buf.push_str(alt);
+            push_normalized_lf(alt, buf);
             buf.push_str("](");
-            buf.push_str(src);
+            push_normalized_lf(src, buf);
             buf.push(')');
         }
         BlockKind::Unknown { raw, hint: _ } => {
             if !raw.is_empty() {
-                buf.push_str(raw);
-                if !raw.ends_with('\n') {
+                push_normalized_lf(raw, buf);
+                if !buf.ends_with('\n') {
                     buf.push('\n');
                 }
                 return;
@@ -351,13 +354,10 @@ fn render_spans(spans: &[Span], buf: &mut String, at_line_start: bool, in_cell: 
 
 fn render_span(span: &Span, buf: &mut String, at_line_start: bool, in_cell: bool) -> bool {
     match span {
-        Span::Text(text) => {
-            push_escaped_text(text, buf, at_line_start);
-            text.ends_with('\n')
-        }
+        Span::Text(text) => render_text_span(text, buf, at_line_start, in_cell),
         Span::Code(code) => {
             render_code_span(code, in_cell, buf);
-            code.ends_with('\n')
+            !in_cell && matches!(code.chars().last(), Some('\n' | '\r'))
         }
         Span::Bold(inner) => {
             buf.push_str("**");
@@ -375,16 +375,34 @@ fn render_span(span: &Span, buf: &mut String, at_line_start: bool, in_cell: bool
             buf.push('[');
             let end = render_spans(spans, buf, at_line_start, in_cell);
             buf.push_str("](");
-            buf.push_str(href);
+            if in_cell {
+                push_cell_content(href, buf, true);
+            } else {
+                push_normalized_lf(href, buf);
+            }
             buf.push(')');
             end
         }
     }
 }
 
-fn push_escaped_text(text: &str, buf: &mut String, at_line_start: bool) {
+fn render_text_span(text: &str, buf: &mut String, at_line_start: bool, in_cell: bool) -> bool {
     let mut line_start = at_line_start;
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '\r' | '\n') {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if in_cell {
+                buf.push_str("<br>");
+                line_start = false;
+            } else {
+                buf.push('\n');
+                line_start = true;
+            }
+            continue;
+        }
         let escape = match ch {
             '\\' | '*' | '_' | '|' | '<' | '>' => true,
             '#' => line_start,
@@ -394,31 +412,50 @@ fn push_escaped_text(text: &str, buf: &mut String, at_line_start: bool) {
             buf.push('\\');
         }
         buf.push(ch);
-        line_start = ch == '\n';
+        line_start = false;
     }
+    !in_cell && line_start
 }
 
 fn render_code_span(code: &str, in_cell: bool, buf: &mut String) {
-    if in_cell && code.contains('|') {
-        push_fenced_code_span(&code.replace('|', "\\|"), buf);
-    } else {
-        push_fenced_code_span(code, buf);
-    }
-}
-
-fn push_fenced_code_span(content: &str, buf: &mut String) {
-    let run = max_backtick_run(content);
+    let run = max_backtick_run(code);
     if run == 0 {
         buf.push('`');
-        buf.push_str(content);
+        push_code_content(code, in_cell, buf);
         buf.push('`');
     } else {
         let fence = "`".repeat(run + 1);
         buf.push_str(&fence);
         buf.push(' ');
-        buf.push_str(content);
+        push_code_content(code, in_cell, buf);
         buf.push(' ');
         buf.push_str(&fence);
+    }
+}
+
+fn push_code_content(code: &str, in_cell: bool, buf: &mut String) {
+    if in_cell {
+        push_cell_content(code, buf, true);
+    } else {
+        push_normalized_lf(code, buf);
+    }
+}
+
+/// Writes cell content without physical line breaks: newlines become `<br>`
+/// and `|` is escaped when `escape_pipe` is set.
+fn push_cell_content(text: &str, buf: &mut String, escape_pipe: bool) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' | '\n' => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                buf.push_str("<br>");
+            }
+            '|' if escape_pipe => buf.push_str("\\|"),
+            other => buf.push(other),
+        }
     }
 }
 
@@ -965,6 +1002,162 @@ mod tests {
     }
 
     #[test]
+    fn crlf_and_cr_are_normalized_in_every_block_kind() {
+        let cases: Vec<(IrEvent, &str)> = vec![
+            (
+                IrEvent::Block(block(BlockKind::Heading {
+                    level: 1,
+                    spans: text_spans(&["A\r\n# B\rC"]),
+                })),
+                "# A\n\\# B\nC\n",
+            ),
+            (
+                IrEvent::Block(block(BlockKind::Paragraph {
+                    spans: vec![Span::Code("a\r\nb\rc".into())],
+                })),
+                "`a\nb\nc`\n",
+            ),
+            (
+                IrEvent::Block(block(BlockKind::List {
+                    ordered: false,
+                    start: 1,
+                    items: vec![ListItem {
+                        depth: 0,
+                        task: None,
+                        blocks: vec![para("a\r\nb\rc")],
+                    }],
+                })),
+                "- a\nb\nc\n",
+            ),
+            (
+                IrEvent::Block(block(BlockKind::CodeBlock {
+                    lang: Some("rust".into()),
+                    text: "x\r\ny\rz".into(),
+                })),
+                "```rust\nx\ny\nz\n```\n",
+            ),
+            (
+                IrEvent::Block(block(BlockKind::Quote {
+                    blocks: vec![para("q1\r\nq2\rq3")],
+                })),
+                "> q1\n> q2\n> q3\n",
+            ),
+            (
+                IrEvent::Block(block(BlockKind::Image {
+                    src: "a\r\nb.png".into(),
+                    alt: "p\r\nic".into(),
+                })),
+                "![p\nic](a\nb.png)\n",
+            ),
+            (
+                IrEvent::Block(block(BlockKind::Unknown {
+                    raw: "x\r\ny\rz".into(),
+                    hint: Some("h\r".into()),
+                })),
+                "x\ny\nz\n",
+            ),
+            (
+                IrEvent::Block(block(BlockKind::Paragraph {
+                    spans: vec![Span::Link {
+                        href: "http://x\r\ny".into(),
+                        spans: vec![Span::Text("t\r\nu".into())],
+                    }],
+                })),
+                "[t\nu](http://x\ny)\n",
+            ),
+            (
+                chunk(0, true, true, &["h1\r\nh2"], &[&["a\rb"]]),
+                "| h1<br>h2 |\n| --- |\n| a<br>b |\n",
+            ),
+        ];
+
+        for (event, expected) in cases {
+            let (output, stats) = render_events(vec![event.clone()]);
+            assert!(
+                !output.contains('\r'),
+                "CR leaked from {event:?}: {output:?}"
+            );
+            assert_eq!(output, expected, "wrong output for {event:?}");
+            assert_eq!(stats.bytes_written, output.len() as u64);
+        }
+    }
+
+    #[test]
+    fn multiline_table_cells_use_br_and_keep_columns() {
+        let table = block(BlockKind::Table {
+            header: text_spans(&["A\r\nB", "C"]),
+            rows: vec![
+                vec![
+                    Span::Text("line one\r\nline two\nline three".into()),
+                    Span::Code("a\r\nb|c".into()),
+                ],
+                vec![
+                    Span::Bold(vec![Span::Text("x\ry".into())]),
+                    Span::Link {
+                        href: "http://x/y|z\r\nw".into(),
+                        spans: vec![Span::Text("l|1\r\nl2".into())],
+                    },
+                ],
+            ],
+            align: vec![Align::None, Align::None],
+        });
+        let (output, _) = render_events(vec![IrEvent::Block(table)]);
+        assert_eq!(
+            output,
+            "| A<br>B | C |\n\
+             | --- | --- |\n\
+             | line one<br>line two<br>line three | `a<br>b\\|c` |\n\
+             | **x<br>y** | [l\\|1<br>l2](http://x/y\\|z<br>w) |\n"
+        );
+        assert!(!output.contains('\r'));
+        for line in output.lines() {
+            assert!(line.starts_with('|') && line.ends_with('|'), "{line:?}");
+            assert_eq!(
+                count_unescaped_pipes(line),
+                3,
+                "broken column count in {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_table_with_multiline_cells_matches_complete_table() {
+        let header = text_spans(&["H\r\n1", "H2"]);
+        let rows: Vec<Vec<Span>> = vec![
+            vec![Span::Text("a\r\nb".into()), Span::Code("c\rd|e".into())],
+            vec![Span::Text("f\n".into()), Span::Text("g".into())],
+            vec![Span::Text("h".into()), Span::Text("i\rj".into())],
+        ];
+        let complete = IrEvent::Block(block(BlockKind::Table {
+            header: header.clone(),
+            rows: rows.clone(),
+            align: vec![Align::None; 2],
+        }));
+        let chunks = (0..3).map(|index| {
+            IrEvent::TableChunk(TableChunk {
+                table_id: 0,
+                source: SourceKind::Native,
+                header: header.clone(),
+                rows: vec![rows[index].clone()],
+                align: vec![Align::None; 2],
+                is_first: index == 0,
+                is_last: index == 2,
+                annotations: Annotations::new(),
+            })
+        });
+
+        let (whole, _) = render_events(vec![complete]);
+        let (streamed, _) = render_events(chunks.collect());
+        assert!(!whole.contains('\r') && !streamed.contains('\r'));
+        assert_eq!(streamed, whole);
+        assert_eq!(
+            whole,
+            "| H<br>1 | H2 |\n| --- | --- |\n\
+             | a<br>b | `c<br>d\\|e` |\n| f<br> | g |\n| h | i<br>j |\n"
+        );
+    }
+
+    #[test]
     fn stats_count_blocks_tables_rows_and_written_bytes() {
         let events = vec![
             IrEvent::Block(block(BlockKind::Rule)),
@@ -1079,6 +1272,12 @@ mod tests {
         }
     }
 
+    fn count_unescaped_pipes(line: &str) -> usize {
+        line.char_indices()
+            .filter(|(index, ch)| *ch == '|' && !line[..*index].ends_with('\\'))
+            .count()
+    }
+
     fn is_subsequence(needle: &[char], haystack: &[char]) -> bool {
         let mut position = 0usize;
         for expected in needle {
@@ -1097,7 +1296,7 @@ mod tests {
             4 => prop_oneof![Just('🎉'), Just('😀'), Just('🦀')],
             10 => prop_oneof![
                 Just('*'), Just('_'), Just('|'), Just('#'), Just('<'), Just('>'), Just('\\'),
-                Just('&'), Just(' '), Just('\t'),
+                Just('&'), Just(' '), Just('\t'), Just('\n'), Just('\r'),
             ],
         ]
     }
@@ -1114,7 +1313,7 @@ mod tests {
                 4 => prop_oneof![Just('🎉'), Just('😀')],
                 8 => prop_oneof![
                     Just('`'), Just('\\'), Just('#'), Just('|'), Just(' '), Just('\t'),
-                    Just('\n'),
+                    Just('\n'), Just('\r'),
                 ],
             ],
             0..16,
@@ -1233,8 +1432,25 @@ mod tests {
             render(Box::new(events.into_iter().map(ok_event)), &mut output)
                 .expect("rendering arbitrary blocks must not fail");
             let markdown = String::from_utf8(output).expect("markdown must be utf8");
+            prop_assert!(!markdown.contains('\r'), "CR leaked into {markdown:?}");
             let actual: Vec<char> = markdown.chars().filter(|ch| !ch.is_whitespace()).collect();
             prop_assert!(is_subsequence(&expected, &actual));
+        }
+
+        #[test]
+        fn multiline_table_rows_never_split(kind in arb_table()) {
+            let (markdown, _) = render_events(vec![IrEvent::Block(block(kind))]);
+            prop_assert!(!markdown.contains('\r'));
+            let mut expected_pipes = None;
+            for line in markdown.lines() {
+                let pipes = count_unescaped_pipes(line);
+                match expected_pipes {
+                    None => expected_pipes = Some(pipes),
+                    Some(count) => {
+                        prop_assert_eq!(pipes, count, "table row broke: {:?}", markdown)
+                    }
+                }
+            }
         }
     }
 }
