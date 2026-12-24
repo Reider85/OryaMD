@@ -2,7 +2,10 @@
 //!
 //! The document is tokenized incrementally with `html5ever::tokenizer`; no
 //! full DOM is built. Tokens are folded into IR blocks and bounded
-//! [`TableChunk`] events as soon as their element closes.
+//! [`TableChunk`] events as soon as their element closes, strictly on demand
+//! of the caller pulling the `IrStream` (no read-ahead). In single-threaded
+//! pipelines the tokenizer runs in the calling thread without spawning a
+//! background worker; see [`HtmlDecoder::single_threaded`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read};
@@ -32,6 +35,11 @@ const HTML_READ_CHUNK_BYTES: usize = 32 * 1024;
 /// images and tables; tables are emitted as bounded chunks with a single
 /// monotonically increasing `table_id`. An optional simple CSS selector
 /// restricts the output to matching subtrees.
+///
+/// The tokenizer is driven lazily (no read-ahead race). [`HtmlDecoder::new`]
+/// uses a background tokenizer thread so the `!Send` `html5ever` tokenizer can
+/// back an `IrStream`; [`HtmlDecoder::single_threaded`] keeps the tokenizer in
+/// the calling thread's TLS slot and spawns no thread at all (BF-06).
 ///
 /// A `<pre>` element produces a `CodeBlock` whose text contains all descendant
 /// text verbatim (nested `code`, `b`, `span` and unknown tags do not split it).
@@ -70,18 +78,33 @@ const HTML_READ_CHUNK_BYTES: usize = 32 * 1024;
 /// effective zero-based `col` (row `0` is the header). Both `table_chunk_rows`
 /// and `table_chunk_bytes` bound only the current chunk, with a single-row
 /// lookahead for a correct `is_last`.
-pub struct HtmlDecoder;
+pub struct HtmlDecoder {
+    background_tokenizer: bool,
+}
 
 impl HtmlDecoder {
-    /// Creates an HTML decoder.
+    /// Creates an HTML decoder with a background tokenizer worker thread.
     pub fn new() -> Self {
-        Self
+        Self {
+            background_tokenizer: true,
+        }
+    }
+
+    /// Creates an HTML decoder for single-threaded pipelines: the tokenizer
+    /// is pulled lazily in the calling thread with no `std::thread::spawn`.
+    ///
+    /// The returned [`IrStream`] must be consumed on the thread that called
+    /// `decode`; only one such stream may be active per thread at a time.
+    pub fn single_threaded() -> Self {
+        Self {
+            background_tokenizer: false,
+        }
     }
 }
 
 impl Default for HtmlDecoder {
     fn default() -> Self {
-        Self
+        Self::new()
     }
 }
 
@@ -94,47 +117,56 @@ impl crate::Decoder for HtmlDecoder {
         classify_head(head, ext).is_ok_and(|format| format == FileFormat::Html)
     }
 
-    fn decode(&self, mut src: ByteSource, cfg: &DecodeCfg) -> Result<IrStream, DecodeError> {
+    fn decode(&self, src: ByteSource, cfg: &DecodeCfg) -> Result<IrStream, DecodeError> {
+        let parts = HtmlIterParts::from_source(src, cfg)?;
+        if self.background_tokenizer {
+            Ok(Box::new(HtmlStream::new(parts)?))
+        } else {
+            Ok(Box::new(HtmlLocalStream::new(parts.into_iter())))
+        }
+    }
+}
+
+/// `Send` inputs needed to construct the `!Send` [`HtmlIter`]. The tokenizer
+/// itself is created on the thread that will poll events, so `decode` can be
+/// called from any thread while still returning an `IrStream: Send`.
+struct HtmlIterParts {
+    reader: Box<dyn Read + Send>,
+    selector: Option<Selector>,
+    row_limit: usize,
+    byte_limit: usize,
+}
+
+impl HtmlIterParts {
+    fn from_source(mut src: ByteSource, cfg: &DecodeCfg) -> Result<Self, DecodeError> {
         let selector = Selector::parse(cfg.html_selector.as_deref())?;
         let sample = src.read_head(ENCODING_SAMPLE_MAX_BYTES)?;
         let encoding = resolve_encoding(&cfg.encoding, &sample)?;
         let reader = decode_to_utf8_with_warnings(src, encoding);
-        let (row_limit, byte_limit) = (cfg.table_chunk_rows, cfg.table_chunk_bytes);
-        let (requests, request_rx) = std::sync::mpsc::channel::<()>();
-        let (response_tx, responses) =
-            std::sync::mpsc::channel::<Option<Result<IrEvent, DecodeError>>>();
-        std::thread::Builder::new()
-            .name("oryamd-html-tokenizer".to_owned())
-            .spawn(move || {
-                let state = ParserState::new(selector, row_limit, byte_limit);
-                let sink = HtmlSink {
-                    state: std::cell::RefCell::new(state),
-                };
-                let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
-                let mut iter = HtmlIter {
-                    reader: Box::new(reader),
-                    tokenizer,
-                    queue: BufferQueue::default(),
-                    buf: vec![0u8; HTML_READ_CHUNK_BYTES],
-                    carry: Vec::new(),
-                    eof: false,
-                    finished: false,
-                    fatal: None,
-                };
-                while request_rx.recv().is_ok() {
-                    let event = iter.next();
-                    let exhausted = event.is_none();
-                    if response_tx.send(event).is_err() || exhausted {
-                        break;
-                    }
-                }
-            })
-            .map_err(|error| DecodeError::Io(IoError::from(error)))?;
-        Ok(Box::new(HtmlStream {
-            requests,
-            responses,
+        Ok(Self {
+            reader: Box::new(reader),
+            selector,
+            row_limit: cfg.table_chunk_rows,
+            byte_limit: cfg.table_chunk_bytes,
+        })
+    }
+
+    fn into_iter(self) -> HtmlIter {
+        let state = ParserState::new(self.selector, self.row_limit, self.byte_limit);
+        let sink = HtmlSink {
+            state: std::cell::RefCell::new(state),
+        };
+        let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+        HtmlIter {
+            reader: self.reader,
+            tokenizer,
+            queue: BufferQueue::default(),
+            buf: vec![0u8; HTML_READ_CHUNK_BYTES],
+            carry: Vec::new(),
+            eof: false,
             finished: false,
-        }))
+            fatal: None,
+        }
     }
 }
 
@@ -1416,10 +1448,109 @@ impl TokenSink for HtmlSink {
     }
 }
 
+thread_local! {
+    /// Holds the `!Send` `html5ever` tokenizer for a single-threaded pipeline.
+    static LOCAL_HTML_ITER: std::cell::RefCell<Option<HtmlIter>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `Send` handle driving an [`HtmlIter`] stored in the calling thread's TLS.
+///
+/// `html5ever::tokenizer::Tokenizer` contains non-atomic `StrTendril`s and is
+/// therefore `!Send`, while [`IrStream`] requires `Send`. With `threads == 1`
+/// the pipeline consumes the stream on the calling thread, so the tokenizer
+/// can live in TLS rather than a spawned worker thread. The slot is cleared on
+/// exhaustion or `Drop` so no state leaks into a later conversion.
+struct HtmlLocalStream {
+    owner: std::thread::ThreadId,
+    active: bool,
+}
+
+impl HtmlLocalStream {
+    fn new(iter: HtmlIter) -> Self {
+        let owner = std::thread::current().id();
+        LOCAL_HTML_ITER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            assert!(
+                slot.is_none(),
+                "nested single-threaded HTML streams on the same thread are unsupported"
+            );
+            *slot = Some(iter);
+        });
+        Self {
+            owner,
+            active: true,
+        }
+    }
+}
+
+impl Iterator for HtmlLocalStream {
+    type Item = Result<IrEvent, DecodeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        assert_eq!(
+            std::thread::current().id(),
+            self.owner,
+            "single-threaded HTML stream must be consumed on its creating thread"
+        );
+        if !self.active {
+            return None;
+        }
+        LOCAL_HTML_ITER.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let event = borrow.as_mut().and_then(|iter| iter.next());
+            if event.is_none() {
+                *borrow = None;
+                self.active = false;
+            }
+            event
+        })
+    }
+}
+
+impl Drop for HtmlLocalStream {
+    fn drop(&mut self) {
+        if self.owner == std::thread::current().id() && self.active {
+            LOCAL_HTML_ITER.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+}
+
+/// Pull-driven tokenizer worker used when `threads > 1`: the `!Send`
+/// `HtmlIter` stays on this thread while the caller requests one event at a
+/// time through bounded channels.
 struct HtmlStream {
     requests: std::sync::mpsc::Sender<()>,
     responses: std::sync::mpsc::Receiver<Option<Result<IrEvent, DecodeError>>>,
     finished: bool,
+}
+
+impl HtmlStream {
+    fn new(parts: HtmlIterParts) -> Result<Self, DecodeError> {
+        let (requests, request_rx) = std::sync::mpsc::channel::<()>();
+        let (response_tx, responses) =
+            std::sync::mpsc::channel::<Option<Result<IrEvent, DecodeError>>>();
+        std::thread::Builder::new()
+            .name("oryamd-html-tokenizer".to_owned())
+            .spawn(move || {
+                let mut iter = parts.into_iter();
+                while request_rx.recv().is_ok() {
+                    let event = iter.next();
+                    let exhausted = event.is_none();
+                    if response_tx.send(event).is_err() || exhausted {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| DecodeError::Io(IoError::from(error)))?;
+        Ok(Self {
+            requests,
+            responses,
+            finished: false,
+        })
+    }
 }
 
 impl Iterator for HtmlStream {
@@ -1874,6 +2005,42 @@ mod tests {
         needle
             .chars()
             .all(|ch| rest.any(|candidate| candidate == ch))
+    }
+
+    /// Records the thread performing every read so the test can prove that
+    /// decoding happens lazily in the caller's thread with no background worker.
+    struct ThreadCheckReader {
+        expected: std::thread::ThreadId,
+        other_thread: Arc<AtomicBool>,
+        inner: io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for ThreadCheckReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::thread::current().id() != self.expected {
+                self.other_thread.store(true, Ordering::SeqCst);
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    #[test]
+    fn single_threaded_decode_is_lazy_and_never_spawns_a_background_thread() {
+        let caller = std::thread::current().id();
+        let other_thread = Arc::new(AtomicBool::new(false));
+        let reader = ThreadCheckReader {
+            expected: caller,
+            other_thread: Arc::clone(&other_thread),
+            inner: io::Cursor::new(b"<h1>Title</h1><p>body</p>".to_vec()),
+        };
+        let source = ByteSource::from_reader(Box::new(reader), 4096);
+        let stream = HtmlDecoder::single_threaded()
+            .decode(source, &DecodeCfg::default())
+            .expect("decode");
+        assert!(!other_thread.load(Ordering::SeqCst));
+        let events: Vec<IrEvent> = stream.collect::<Result<_, _>>().expect("stream");
+        assert!(!other_thread.load(Ordering::SeqCst));
+        assert_eq!(render_events(events), "# Title\n\nbody\n");
     }
 
     #[test]

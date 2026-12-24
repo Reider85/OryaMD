@@ -20,12 +20,25 @@ pub struct DecoderRegistry {
 }
 
 impl DecoderRegistry {
-    /// Builds the standard MVP registry.
+    /// Builds the standard MVP registry with a background HTML tokenizer.
     pub fn new() -> Self {
+        Self::with_threads(2)
+    }
+
+    /// Builds the standard MVP registry for `threads` pipeline threads.
+    ///
+    /// For `threads == 1` the HTML decoder is polled in the calling thread
+    /// with no background tokenizer worker; otherwise it uses one.
+    pub fn with_threads(threads: usize) -> Self {
+        let html: Box<dyn Decoder> = if threads == 1 {
+            Box::new(crate::html::HtmlDecoder::single_threaded())
+        } else {
+            Box::new(crate::html::HtmlDecoder::new())
+        };
         Self::from_decoders(vec![
             Box::new(crate::txt::TxtDecoder::new()),
             Box::new(crate::csv::CsvDecoder::new()),
-            Box::new(crate::html::HtmlDecoder::new()),
+            html,
         ])
     }
 
@@ -121,5 +134,51 @@ mod tests {
     fn missing_decoder_is_unsupported() {
         let registry = DecoderRegistry::from_decoders(Vec::new());
         assert!(detect_format(registry.as_slice(), None, b"plain text").is_err());
+    }
+
+    #[test]
+    fn with_threads_one_decodes_html_in_the_calling_thread() {
+        use std::io::{self, Cursor, Read};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use oryamd_core::{ByteSource, DecodeCfg};
+
+        struct ThreadCheckReader {
+            expected: std::thread::ThreadId,
+            other_thread: Arc<AtomicBool>,
+            inner: Cursor<Vec<u8>>,
+        }
+
+        impl Read for ThreadCheckReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if std::thread::current().id() != self.expected {
+                    self.other_thread.store(true, Ordering::SeqCst);
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let caller = std::thread::current().id();
+        let other_thread = Arc::new(AtomicBool::new(false));
+        let source = ByteSource::from_reader(
+            Box::new(ThreadCheckReader {
+                expected: caller,
+                other_thread: Arc::clone(&other_thread),
+                inner: Cursor::new(b"<p>inline</p>".to_vec()),
+            }),
+            4096,
+        );
+        let registry = DecoderRegistry::with_threads(1);
+        let stream = registry
+            .get("html")
+            .expect("html decoder")
+            .decode(source, &DecodeCfg::default())
+            .expect("decode");
+        assert_eq!(stream.count(), 1);
+        assert!(
+            !other_thread.load(Ordering::SeqCst),
+            "HTML tokenizer ran on a background thread with threads == 1"
+        );
     }
 }

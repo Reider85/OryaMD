@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use crossbeam_channel::{bounded, Receiver};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use rayon::prelude::*;
 
 use crate::error::{ConfigError, DecodeError, IoError, PipelineError};
@@ -24,9 +24,13 @@ use crate::render::{RenderStats, Renderer};
 use crate::source::ByteSource;
 use crate::HEAD_SNIFF_BYTES;
 
-/// Maximum number of events collected into one batch before it is submitted
+/// Maximum number of IR events collected into one batch before it is submitted
 /// to the rayon pool.
-const BATCH_EVENTS: usize = 64;
+///
+/// Kept small so a batch cannot inflate the in-flight event budget beyond
+/// [`inflight_budget`]; `TableChunk` boundaries (`is_last`) still force an
+/// immediate flush.
+const BATCH_EVENTS: usize = 4;
 
 /// Hook that resolves the input format from a sniffed head and an optional path.
 pub type FormatDetectHook =
@@ -84,7 +88,8 @@ pub struct PipelineStats {
     pub events: u64,
     /// Effective thread count from [`ConvertOptions`].
     pub threads: usize,
-    /// Default capacity of each bounded channel (`2 * threads.max(1)`).
+    /// Default capacity of each bounded channel (`2 * threads.max(1)` slots).
+    /// The total number of in-flight events is capped at `2 * threads.max(1)`.
     pub channel_capacity: usize,
     /// Number of batches processed through the rayon pool.
     pub parallel_batches: u64,
@@ -93,9 +98,21 @@ pub struct PipelineStats {
 /// An item travelling from the producer to the reordering stage.
 type WorkItem = Result<(u64, Vec<IrEvent>), DecodeError>;
 
-/// Returns the default bounded-channel capacity for `threads`.
-fn channel_capacity(threads: usize) -> usize {
+/// Returns the maximum number of IR events simultaneously in flight between
+/// the decoder and the writer: producer batch + both bounded channels + rayon
+/// work + renderer (§2.4, §3.5, BF-06).
+///
+/// Fixed at `2 * threads.max(1)` *events*, never `2 * threads * BATCH_EVENTS`:
+/// the producer acquires one token per event before pulling it from `stream`
+/// and the renderer releases one token after rendering it.
+fn inflight_budget(threads: usize) -> usize {
     2 * threads.max(1)
+}
+
+/// Returns the default bounded-channel capacity (`2 * threads.max(1)` slots)
+/// for `threads`; in-flight events are bounded separately by [`inflight_budget`].
+fn channel_capacity(threads: usize) -> usize {
+    inflight_budget(threads)
 }
 
 /// Logs the summary of a completed conversion to the configured subscriber.
@@ -117,16 +134,19 @@ fn join_worker<T>(handle: JoinHandle<T>) -> Result<T, PipelineError> {
         .map_err(|_| PipelineError::Io(IoError::config("pipeline worker thread panicked")))
 }
 
-/// Renders events arriving from the ordered channel.
+/// Renders events arriving from the ordered channel, releasing one in-flight
+/// token per rendered event. Dropping `tokens_tx` on error unblocks the producer.
 fn render_received<W: Write>(
     mut renderer: Renderer<W>,
     ordered_rx: &Receiver<Result<IrEvent, DecodeError>>,
+    tokens_tx: Sender<()>,
     stats: &mut PipelineStats,
 ) -> Result<RenderStats, PipelineError> {
     for event in ordered_rx {
         let event = event?;
         stats.events += 1;
         renderer.render_event(event)?;
+        let _ = tokens_tx.send(());
     }
     Ok(renderer.finish()?)
 }
@@ -137,8 +157,10 @@ fn render_received<W: Write>(
 /// no rayon pool. `threads > 1` uses two bounded channels and a rayon pool; the
 /// events are tagged with a monotonically increasing batch index and restored
 /// to that order before reaching the renderer, so the Markdown bytes do not
-/// depend on the thread count. A fatal decoder or renderer error stops the
-/// pipeline, closes the channels and joins all spawned threads.
+/// depend on the thread count. At most `2 * threads.max(1)` events (including
+/// batches and in-progress work) exist between the decoder and writer at once.
+/// A fatal decoder or renderer error stops the pipeline, closes the channels
+/// and joins all spawned threads.
 pub fn run_pipeline(
     mut source: ByteSource,
     path: Option<&Path>,
@@ -189,7 +211,7 @@ pub fn run_pipeline(
     );
 
     let stream = decode(source, format, decode_cfg)?;
-    let stream = analyze(stream, detect_cfg);
+    let mut stream = analyze(stream, detect_cfg);
 
     let renderer = Renderer::new(out);
     let mut stats = PipelineStats {
@@ -220,13 +242,25 @@ pub fn run_pipeline(
 
     let (work_tx, work_rx) = bounded::<WorkItem>(capacity);
     let (ordered_tx, ordered_rx) = bounded::<Result<IrEvent, DecodeError>>(capacity);
+    let (tokens_tx, tokens_rx) = bounded::<()>(inflight_budget(threads));
+    for _ in 0..inflight_budget(threads) {
+        let _ = tokens_tx.send(());
+    }
     let parallel_batches = Arc::new(AtomicU64::new(0));
     let batches_for_worker = Arc::clone(&parallel_batches);
 
     let producer: JoinHandle<()> = std::thread::spawn(move || {
         let mut index = 0u64;
         let mut batch = Vec::with_capacity(BATCH_EVENTS);
-        for event in stream {
+        loop {
+            // Acquire an in-flight slot before pulling the next event, so a
+            // stalled writer bounds the decoder by `inflight_budget(threads)`.
+            if tokens_rx.recv().is_err() {
+                return;
+            }
+            let Some(event) = stream.next() else {
+                break;
+            };
             match event {
                 Ok(event) => {
                     let ends_table = matches!(&event, IrEvent::TableChunk(chunk) if chunk.is_last);
@@ -273,7 +307,7 @@ pub fn run_pipeline(
         }
     });
 
-    let render_result = render_received(renderer, &ordered_rx, &mut stats);
+    let render_result = render_received(renderer, &ordered_rx, tokens_tx, &mut stats);
     drop(ordered_rx);
 
     join_worker(producer)?;

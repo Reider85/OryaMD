@@ -415,7 +415,7 @@ fn run_command(args: Args) -> i32 {
 
     let format: Format = format.into();
     let detect: DetectMode = detect.into();
-    let registry = Arc::new(DecoderRegistry::new());
+    let registry = Arc::new(DecoderRegistry::with_threads(threads));
     let mut succeeded = 0usize;
     let mut failures = Vec::new();
 

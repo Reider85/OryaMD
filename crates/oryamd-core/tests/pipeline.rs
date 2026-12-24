@@ -252,42 +252,84 @@ impl Write for GatedWriter {
 
 #[test]
 fn backpressure_bounds_inflight_events() {
-    const EVENTS: usize = 800;
-    const MAX_IN_FLIGHT: usize = 400;
+    const EVENTS: usize = 400;
 
-    let event = paragraph("x");
-    let events: Vec<IrEvent> = (0..EVENTS).map(|_| event.clone()).collect();
-    let produced = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&produced);
-    let stream: IrStream = Box::new(events.into_iter().map(move |event| {
-        counted.fetch_add(1, Ordering::SeqCst);
-        Ok::<IrEvent, DecodeError>(event)
-    }));
+    for threads in [2usize, 4] {
+        let budget = 2 * threads;
+        let event = paragraph("x");
+        let events: Vec<IrEvent> = (0..EVENTS).map(|_| event.clone()).collect();
+        let produced = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&produced);
+        let stream: IrStream = Box::new(events.into_iter().map(move |event| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok::<IrEvent, DecodeError>(event)
+        }));
 
-    let (notify, notified) = mpsc::channel::<()>();
-    let (gate_tx, gate) = mpsc::channel::<()>();
-    let monitor = Arc::clone(&produced);
-    let gate_thread = std::thread::spawn(move || {
-        let mut written = 0usize;
-        for _ in notified {
-            written += 1;
-            let in_flight = monitor.load(Ordering::SeqCst).saturating_sub(written);
-            assert!(
-                in_flight <= MAX_IN_FLIGHT,
-                "in-flight events grew to {in_flight}"
-            );
-            if gate_tx.send(()).is_err() {
-                break;
+        let (notify, notified) = mpsc::channel::<()>();
+        let (gate_tx, gate) = mpsc::channel::<()>();
+        let monitor = Arc::clone(&produced);
+        let peak = Arc::new(AtomicUsize::new(0));
+        let peak_monitor = Arc::clone(&peak);
+        let gate_thread = std::thread::spawn(move || {
+            let mut written = 0usize;
+            for _ in notified {
+                written += 1;
+                let in_flight = monitor.load(Ordering::SeqCst).saturating_sub(written);
+                peak_monitor.fetch_max(in_flight, Ordering::SeqCst);
+                assert!(
+                    in_flight <= budget,
+                    "in-flight events grew to {in_flight} (budget {budget})"
+                );
+                if gate_tx.send(()).is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
 
-    let hooks = PipelineHooks::new(detect_hook(), decode_hook_stream(stream), analyze_hook());
-    let mut writer = GatedWriter { notify, gate };
-    run(2, hooks, &mut writer).expect("pipeline succeeds");
-    drop(writer);
-    gate_thread.join().expect("monitor did not panic");
-    assert_eq!(produced.load(Ordering::SeqCst), EVENTS);
+        let hooks = PipelineHooks::new(detect_hook(), decode_hook_stream(stream), analyze_hook());
+        let mut writer = GatedWriter { notify, gate };
+        run(threads, hooks, &mut writer).expect("pipeline succeeds");
+        drop(writer);
+        gate_thread.join().expect("monitor did not panic");
+        assert_eq!(produced.load(Ordering::SeqCst), EVENTS);
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "stages did not overlap while the writer was stalled"
+        );
+    }
+}
+
+#[test]
+fn single_thread_runs_every_stage_on_calling_thread() {
+    let caller = std::thread::current().id();
+    let work: Box<WorkHook> = Box::new(move |event| {
+        assert_eq!(
+            std::thread::current().id(),
+            caller,
+            "single-threaded pipeline dispatched work to another thread"
+        );
+        event
+    });
+    let events = vec![paragraph("a"), paragraph("b"), paragraph("c")];
+    let hooks =
+        PipelineHooks::new(detect_hook(), decode_hook(events), analyze_hook()).with_work(work);
+    let mut out = Vec::new();
+    let stats = run(1, hooks, &mut out).expect("pipeline succeeds");
+    assert_eq!(stats.events, 3);
+    assert_eq!(stats.parallel_batches, 0);
+    assert_eq!(String::from_utf8(out).expect("utf8"), "a\n\nb\n\nc\n");
+}
+
+struct FailingWriter;
+
+impl Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "writer failed"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -296,13 +338,49 @@ fn midstream_error_aborts_and_joins_workers() {
     let weak = Arc::downgrade(&token);
 
     for threads in [1usize, 4] {
+        let stream_token = Arc::clone(&token);
+        let events = vec![Ok(paragraph("a")), Ok(paragraph("b"))];
+        let stream: IrStream = Box::new(events.into_iter().inspect(move |_| {
+            let _keep_alive = &stream_token;
+        }));
+        let kept = Arc::clone(&token);
+        let work: Box<WorkHook> = Box::new(move |event| {
+            let _keep_alive = &kept;
+            event
+        });
+        let hooks = PipelineHooks::new(detect_hook(), decode_hook_stream(stream), analyze_hook())
+            .with_work(work);
+        let result = run(threads, hooks, &mut FailingWriter);
+        assert!(
+            matches!(result, Err(PipelineError::Render(_))),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    drop(token);
+    assert!(
+        weak.upgrade().is_none(),
+        "a worker survived the aborted pipeline"
+    );
+}
+
+#[test]
+fn midstream_decode_error_closes_channels_and_joins_workers() {
+    let token = Arc::new(());
+    let weak = Arc::downgrade(&token);
+
+    for threads in [1usize, 4] {
+        let stream_token = Arc::clone(&token);
         let stream: IrStream = Box::new(
             vec![
                 Ok(paragraph("a")),
                 Ok(paragraph("b")),
                 Err(DecodeError::Protocol("boom".into())),
             ]
-            .into_iter(),
+            .into_iter()
+            .inspect(move |_| {
+                let _keep_alive = &stream_token;
+            }),
         );
         let kept = Arc::clone(&token);
         let work: Box<WorkHook> = Box::new(move |event| {
