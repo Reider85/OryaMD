@@ -429,6 +429,41 @@ fn invalid_output_targets_are_config_errors() {
         .code(1)
         .stdout("")
         .stderr(contains("does not exist"));
+
+    binary()
+        .args([
+            "convert",
+            first.to_str().unwrap(),
+            "-o",
+            missing.join("out.md").to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("does not exist"));
+
+    binary()
+        .args(["convert", first.to_str().unwrap(), "-o", ""])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("--output"));
+
+    binary()
+        .args([
+            "convert",
+            first.to_str().unwrap(),
+            "-o",
+            file.join("child.md").to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("does not exist"));
+    assert!(!file.exists());
+    assert!(entries(dir.path())
+        .iter()
+        .all(|name| !name.ends_with(".tmp")));
 }
 
 #[test]
@@ -506,6 +541,38 @@ fn existing_output_file_is_overwritten_without_temp_leftovers() {
         entries(dir.path())
             .iter()
             .all(|name| !name.ends_with(".tmp")),
+        "temporary files were left behind"
+    );
+}
+
+#[test]
+fn failed_conversion_preserves_existing_output_and_leaves_no_temp() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("input.txt");
+    let output = dir.path().join("output.md");
+    std::fs::write(&input, b"bad\0binary\n").expect("write input");
+    std::fs::write(&output, "previous content\n").expect("write output");
+
+    binary()
+        .args([
+            "convert",
+            input.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("oryamd"));
+
+    assert_eq!(
+        std::fs::read_to_string(&output).expect("read output"),
+        "previous content\n"
+    );
+    assert!(
+        entries(dir.path())
+            .iter()
+            .all(|name| !name.ends_with(".tmp") && !name.ends_with(".bak")),
         "temporary files were left behind"
     );
 }

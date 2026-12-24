@@ -11,8 +11,18 @@ const MIN_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 /// A reader that can expose a bounded head without consuming it.
+///
+/// This is the public contract of [`ByteSource::Reader`]: the buffered reader
+/// built by [`ByteSource::from_reader`] stores the bytes returned by
+/// [`read_head`](PeekRead::read_head) in an internal replay prefix so that the
+/// subsequent [`Read`] starts from the very first byte. Repeated `read_head`
+/// calls are idempotent, and the prefix is replayed even after partial reads.
 pub trait PeekRead: Read + Send {
     /// Returns up to `max_bytes` leading bytes without advancing the reader.
+    ///
+    /// Calling this method again with the same or a larger limit returns the
+    /// same leading bytes; bytes revealed by earlier calls are never dropped
+    /// from the stream.
     fn read_head(&mut self, max_bytes: usize) -> Result<Vec<u8>, io::Error>;
 }
 
@@ -56,18 +66,26 @@ impl PeekRead for PrefixedReader {
         if max_bytes == 0 {
             return Ok(Vec::new());
         }
+        // Compact the already-consumed part of the prefix before appending
+        // fresh bytes so the replay buffer stays aligned with the stream.
+        if self.pos > 0 {
+            self.prefix.copy_within(self.pos.., 0);
+            self.prefix.truncate(self.prefix.len() - self.pos);
+            self.pos = 0;
+        }
         let mut out = Vec::with_capacity(max_bytes.min(MAX_BUFFER_BYTES));
-        let buffered = self.prefix.len().saturating_sub(self.pos);
-        let from_prefix = buffered.min(max_bytes);
-        out.extend_from_slice(&self.prefix[self.pos..self.pos + from_prefix]);
+        let from_prefix = self.prefix.len().min(max_bytes);
+        out.extend_from_slice(&self.prefix[..from_prefix]);
 
         let mut chunk = [0u8; 8192];
         while out.len() < max_bytes {
             let want = (max_bytes - out.len()).min(chunk.len());
-            let count = self.inner.read(&mut chunk[..want])?;
-            if count == 0 {
-                break;
-            }
+            let count = match self.inner.read(&mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
             out.extend_from_slice(&chunk[..count]);
             self.prefix.extend_from_slice(&chunk[..count]);
         }
@@ -76,6 +94,15 @@ impl PeekRead for PrefixedReader {
 }
 
 /// Source of input bytes: a memory-mapped file, a buffered reader, or memory.
+///
+/// This is the concrete form of the §2.3 contract: a mapping is wrapped in a
+/// [`Cursor`] to track its read position, and the streaming reader uses
+/// [`PeekRead`] so [`read_head`](Self::read_head) can replay the sniffed prefix
+/// to [`Read`] without losing bytes. All constructors wrap their input in one
+/// of these variants; external code should use the constructors and
+/// [`read_head`](Self::read_head) rather than constructing the variants
+/// directly (a plain `PeekRead` without replay semantics would break the
+/// invariant).
 pub enum ByteSource {
     /// Memory-mapped file wrapped in a cursor that tracks the read position.
     Mmap(Cursor<memmap2::Mmap>),
@@ -135,6 +162,11 @@ impl ByteSource {
     }
 
     /// Returns up to `max_bytes` leading bytes without consuming them.
+    ///
+    /// For [`Self::Reader`] the bytes are buffered in the internal replay
+    /// prefix of [`PeekRead`]; for the cursor variants the current position is
+    /// used without advancing it. Repeated calls are idempotent, and the
+    /// subsequent [`Read`] always begins with these bytes.
     pub fn read_head(&mut self, max_bytes: usize) -> Result<Vec<u8>, IoError> {
         match self {
             Self::Reader(reader) => reader.read_head(max_bytes).map_err(IoError::from),
@@ -301,5 +333,101 @@ mod tests {
         assert!(matches!(source, ByteSource::Reader(_)));
         let source = ByteSource::from_reader(Box::new(Cursor::new(Vec::new())), usize::MAX);
         assert!(matches!(source, ByteSource::Reader(_)));
+    }
+
+    #[test]
+    fn bom_and_utf16_bytes_are_preserved_for_all_source_kinds() {
+        let samples: &[&[u8]] = &[
+            b"\xef\xbb\xbfhello",
+            b"\xff\xfeh\x00i\x00",
+            b"\xfe\xff\x00h\x00i",
+        ];
+        for bytes in samples {
+            let mut file = NamedTempFile::new().expect("temp file");
+            file.write_all(bytes).expect("write");
+            file.flush().expect("flush");
+
+            let mut from_path = ByteSource::from_path(file.path(), 0).expect("from_path");
+            let mut from_reader = ByteSource::from_reader(Box::new(Cursor::new(bytes.to_vec())), 0);
+            let mut from_cursor = ByteSource::from_cursor(bytes.to_vec());
+
+            for source in [&mut from_path, &mut from_reader, &mut from_cursor] {
+                assert_eq!(
+                    source.read_head(4).expect("head"),
+                    &bytes[..bytes.len().min(4)]
+                );
+                assert_eq!(
+                    source.read_head(bytes.len()).expect("repeated head"),
+                    *bytes
+                );
+                let mut rest = Vec::new();
+                source.read_to_end(&mut rest).expect("rest");
+                assert_eq!(&rest, bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_head_with_partial_reads_never_loses_bytes() {
+        let bytes = b"0123456789abcdef".to_vec();
+        let mut source = ByteSource::from_reader(Box::new(Cursor::new(bytes.clone())), 0);
+        assert_eq!(source.read_head(6).expect("first head"), b"012345");
+        let mut first = [0u8; 2];
+        source.read_exact(&mut first).expect("partial read");
+        assert_eq!(&first, b"01");
+        assert_eq!(source.read_head(4).expect("second head"), b"2345");
+        assert_eq!(source.read_head(10).expect("extended head"), b"23456789ab");
+        let mut rest = Vec::new();
+        source.read_to_end(&mut rest).expect("rest");
+        assert_eq!(rest, b"23456789abcdef");
+        let mut full = first.to_vec();
+        full.extend_from_slice(&rest);
+        assert_eq!(full, bytes);
+    }
+
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+
+    #[test]
+    fn io_error_from_reader_is_propagated() {
+        let mut source = ByteSource::from_reader(Box::new(FailingReader), 0);
+        assert!(matches!(source.read_head(8), Err(IoError::Io(_))));
+        let mut out = Vec::new();
+        assert!(source.read_to_end(&mut out).is_err());
+    }
+
+    #[test]
+    fn interrupted_reads_are_retried_in_head() {
+        struct InterruptedOnce {
+            inner: Cursor<Vec<u8>>,
+            interrupted: bool,
+        }
+
+        impl Read for InterruptedOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let mut source = ByteSource::from_reader(
+            Box::new(InterruptedOnce {
+                inner: Cursor::new(b"payload".to_vec()),
+                interrupted: false,
+            }),
+            0,
+        );
+        assert_eq!(source.read_head(7).expect("head"), b"payload");
+        let mut rest = Vec::new();
+        source.read_to_end(&mut rest).expect("rest");
+        assert_eq!(rest, b"payload");
     }
 }

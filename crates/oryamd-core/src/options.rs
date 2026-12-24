@@ -62,7 +62,10 @@ pub enum OutputTarget {
     Stdout,
     /// Write Markdown to a single file.
     File(PathBuf),
-    /// Write one Markdown file per input; reserved for the batch mode.
+    /// Write one Markdown file per input into an existing directory.
+    ///
+    /// The CLI requires `-o` to point to an existing directory; availability
+    /// of the directory is checked by the CLI before conversion.
     Directory(PathBuf),
 }
 
@@ -85,7 +88,9 @@ impl ConvertOptions {
     /// Validates options that can be checked before format detection.
     ///
     /// A selector combined with [`Format::Auto`] is deferred: the pipeline
-    /// checks it again once the actual format is known.
+    /// checks it again once the actual format is known. Filesystem checks for
+    /// [`OutputTarget::File`] and [`OutputTarget::Directory`] are performed by
+    /// the CLI; this method only rejects empty output paths.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.threads == 0 {
             return Err(ConfigError::InvalidThreads(self.threads));
@@ -94,13 +99,14 @@ impl ConvertOptions {
             return Err(ConfigError::SelectorRequiresHtml);
         }
         match &self.output {
-            OutputTarget::Directory(_) => Err(ConfigError::FormatOutputMismatch(
-                "directory output is not part of the MVP".into(),
-            )),
-            OutputTarget::File(path) if path.as_os_str().is_empty() => Err(
-                ConfigError::FormatOutputMismatch("output file path is empty".into()),
-            ),
-            OutputTarget::File(_) | OutputTarget::Stdout => Ok(()),
+            OutputTarget::File(path) | OutputTarget::Directory(path)
+                if path.as_os_str().is_empty() =>
+            {
+                Err(ConfigError::FormatOutputMismatch(
+                    "output path is empty".into(),
+                ))
+            }
+            OutputTarget::File(_) | OutputTarget::Directory(_) | OutputTarget::Stdout => Ok(()),
         }
     }
 }
@@ -198,15 +204,31 @@ mod tests {
     }
 
     #[test]
-    fn directory_output_is_rejected_in_mvp() {
-        let options = ConvertOptions {
-            output: OutputTarget::Directory(PathBuf::from("out")),
-            ..Default::default()
-        };
-        assert!(matches!(
-            options.validate(),
-            Err(ConfigError::FormatOutputMismatch(_))
-        ));
+    fn directory_output_is_accepted_and_empty_paths_are_rejected() {
+        for output in [
+            OutputTarget::Directory(PathBuf::from("out")),
+            OutputTarget::File(PathBuf::from("out.md")),
+            OutputTarget::Stdout,
+        ] {
+            let options = ConvertOptions {
+                output,
+                ..Default::default()
+            };
+            assert!(options.validate().is_ok());
+        }
+        for output in [
+            OutputTarget::Directory(PathBuf::new()),
+            OutputTarget::File(PathBuf::new()),
+        ] {
+            let options = ConvertOptions {
+                output,
+                ..Default::default()
+            };
+            assert!(matches!(
+                options.validate(),
+                Err(ConfigError::FormatOutputMismatch(_))
+            ));
+        }
     }
 
     #[test]

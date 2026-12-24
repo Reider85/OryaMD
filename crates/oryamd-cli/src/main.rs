@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -121,6 +121,24 @@ fn looks_like_directory(path: &Path) -> bool {
         || (std::path::MAIN_SEPARATOR != '/' && text.ends_with('/'))
 }
 
+fn validate_file_output(path: &Path) -> Result<(), PipelineError> {
+    if path.as_os_str().is_empty() {
+        return Err(config_error("output path is empty"));
+    }
+    if path.file_name().is_none() {
+        return Err(config_error("output path has no file name"));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(config_error(format!(
+                "output directory does not exist: {}",
+                parent.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_output(
     output: Option<PathBuf>,
     inputs: &[PathBuf],
@@ -147,6 +165,7 @@ fn resolve_output(
             "-o must be an existing directory for several inputs",
         ));
     }
+    validate_file_output(&path)?;
     Ok(ResolvedOutput::File(path))
 }
 
@@ -236,12 +255,75 @@ impl TempOutput {
 
     fn commit(mut self) -> Result<(), PipelineError> {
         drop(self.file.take());
-        if self.final_path.exists() {
-            std::fs::remove_file(&self.final_path).map_err(IoError::from)?;
-        }
-        std::fs::rename(&self.temp_path, &self.final_path).map_err(IoError::from)?;
-        Ok(())
+        commit_with_rename(&self.final_path, &self.temp_path, |from, to| {
+            std::fs::rename(from, to)
+        })
     }
+}
+
+/// Replaces `final_path` with `temp_path` without deleting the existing file
+/// before a successful rename.
+///
+/// A direct `rename` atomically replaces an existing regular file on Unix. If
+/// the platform refuses to replace an existing file, the old file is moved to
+/// a deterministic sibling backup and the rename is retried; if that retry
+/// fails, the backup is restored. Non-file destinations (for example, a
+/// directory) are never moved aside.
+fn commit_with_rename(
+    final_path: &Path,
+    temp_path: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), PipelineError> {
+    match rename(temp_path, final_path) {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            if !final_path.is_file() {
+                return Err(IoError::from(first_error).into());
+            }
+            let backup_path = backup_path(final_path)?;
+            rename(final_path, &backup_path).map_err(IoError::from)?;
+            match rename(temp_path, final_path) {
+                Ok(()) => {
+                    if let Err(error) = std::fs::remove_file(&backup_path) {
+                        tracing::warn!(
+                            backup = %backup_path.display(),
+                            %error,
+                            "failed to remove backup file after commit"
+                        );
+                    }
+                    Ok(())
+                }
+                Err(second_error) => {
+                    if rename(&backup_path, final_path).is_err()
+                        && std::fs::copy(&backup_path, final_path).is_ok()
+                    {
+                        let _ = std::fs::remove_file(&backup_path);
+                    }
+                    Err(IoError::from(second_error).into())
+                }
+            }
+        }
+    }
+}
+
+/// Returns a deterministic, unused sibling path for backing up an old output.
+fn backup_path(final_path: &Path) -> Result<PathBuf, PipelineError> {
+    let name = final_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| config_error("output path has no file name"))?;
+    for attempt in 0..1024 {
+        let file_name = if attempt == 0 {
+            format!(".{name}.oryamd.bak")
+        } else {
+            format!(".{name}.oryamd.bak.{attempt}")
+        };
+        let candidate = final_path.with_file_name(file_name);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(config_error("no free backup path for output"))
 }
 
 impl Drop for TempOutput {
@@ -530,6 +612,7 @@ mod tests {
 
     #[test]
     fn output_resolution_follows_input_count() {
+        let dir = tempfile::tempdir().expect("temp dir");
         let one = vec![PathBuf::from("one.txt")];
         let two = vec![PathBuf::from("one.txt"), PathBuf::from("two.txt")];
         assert_eq!(resolve_output(None, &one).unwrap(), ResolvedOutput::Stdout);
@@ -539,6 +622,130 @@ mod tests {
             ResolvedOutput::File(PathBuf::from("out.md"))
         );
         assert!(resolve_output(Some(PathBuf::from("out.md")), &two).is_err());
+        assert_eq!(
+            resolve_output(Some(dir.path().to_path_buf()), &one).unwrap(),
+            ResolvedOutput::Directory(dir.path().to_path_buf())
+        );
+        assert!(resolve_output(Some(PathBuf::new()), &one).is_err());
+        assert!(resolve_output(Some(dir.path().join("missing/out.md")), &one).is_err());
+    }
+
+    #[test]
+    fn commit_direct_rename_replaces_existing_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let final_path = dir.path().join("out.md");
+        let temp_path = dir.path().join(".out.md.oryamd.tmp");
+        std::fs::write(&final_path, "old").expect("write old");
+        std::fs::write(&temp_path, "new").expect("write temp");
+
+        let mut calls = 0;
+        commit_with_rename(&final_path, &temp_path, |from, to| {
+            calls += 1;
+            std::fs::rename(from, to)
+        })
+        .expect("commit");
+
+        assert_eq!(calls, 1);
+        assert_eq!(
+            std::fs::read_to_string(&final_path).expect("read final"),
+            "new"
+        );
+        assert!(!temp_path.exists());
+    }
+
+    #[test]
+    fn commit_uses_backup_when_direct_rename_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let final_path = dir.path().join("out.md");
+        let temp_path = dir.path().join(".out.md.oryamd.tmp");
+        let backup = dir.path().join(".out.md.oryamd.bak");
+        std::fs::write(&final_path, "old").expect("write old");
+        std::fs::write(&temp_path, "new").expect("write temp");
+
+        let mut calls = 0;
+        commit_with_rename(&final_path, &temp_path, |from, to| {
+            calls += 1;
+            if calls == 1 {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            std::fs::rename(from, to)
+        })
+        .expect("commit");
+
+        assert_eq!(calls, 3);
+        assert_eq!(
+            std::fs::read_to_string(&final_path).expect("read final"),
+            "new"
+        );
+        assert!(!backup.exists());
+        assert!(!temp_path.exists());
+    }
+
+    #[test]
+    fn commit_restores_backup_when_retry_fails() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let final_path = dir.path().join("out.md");
+        let temp_path = dir.path().join(".out.md.oryamd.tmp");
+        let backup = dir.path().join(".out.md.oryamd.bak");
+        std::fs::write(&final_path, "old").expect("write old");
+        std::fs::write(&temp_path, "new").expect("write temp");
+
+        let mut calls = 0;
+        let result = commit_with_rename(&final_path, &temp_path, |from, to| {
+            calls += 1;
+            match calls {
+                1 => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+                3 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                _ => std::fs::rename(from, to),
+            }
+        });
+        assert!(result.is_err());
+
+        assert_eq!(calls, 4);
+        assert_eq!(
+            std::fs::read_to_string(&final_path).expect("read final"),
+            "old"
+        );
+        assert!(!backup.exists());
+        assert!(temp_path.exists());
+    }
+
+    #[test]
+    fn commit_does_not_move_a_directory_destination() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target");
+        let temp_path = dir.path().join(".target.oryamd.tmp");
+        std::fs::create_dir(&target).expect("create dir");
+        std::fs::write(&temp_path, "new").expect("write temp");
+
+        let mut calls = 0;
+        let result = commit_with_rename(&target, &temp_path, |_, _| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read_dir(&target).expect("read dir").count(), 0);
+        assert!(temp_path.exists());
+    }
+
+    #[test]
+    fn temp_output_commit_error_removes_temp_and_keeps_existing_target() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).expect("create dir");
+
+        let mut temp = TempOutput::new(&target).expect("temp output");
+        temp.file().write_all(b"new").expect("write temp");
+        assert!(matches!(
+            temp.commit(),
+            Err(PipelineError::Io(IoError::Io(_)))
+        ));
+
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read_dir(&target).expect("read dir").count(), 0);
+        assert!(!dir.path().join(".target.oryamd.tmp").exists());
     }
 
     #[test]

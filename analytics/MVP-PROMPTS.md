@@ -154,16 +154,23 @@ pub type IrStream = Box<dyn Iterator<Item = Result<IrEvent, DecodeError>> + Send
 
 ```rust
 // oryamd-core::source
+// Уточнение (BF-08): mmap хранится в Cursor для отслеживания позиции, а
+// потоковый Reader требует peek-контракта, чтобы read_head не терял байты
+// для последующего Read (префикс хранится во внутреннем PrefixedReader).
+pub trait PeekRead: std::io::Read + Send {
+    fn read_head(&mut self, max_bytes: usize) -> Result<Vec<u8>, std::io::Error>;
+}
 pub enum ByteSource {
-    Mmap(memmap2::Mmap),
-    Reader(Box<dyn std::io::Read + Send>), // внутри BufReader с буфером 1–8 МиБ
+    Mmap(std::io::Cursor<memmap2::Mmap>),
+    Reader(Box<dyn PeekRead>), // внутри BufReader с буфером 1–8 МиБ и replay-префиксом
     Cursor(std::io::Cursor<Vec<u8>>),
 }
 impl ByteSource {
     pub fn from_path(path: &std::path::Path, buffer_bytes: usize) -> Result<Self, IoError>;
     pub fn from_reader(reader: Box<dyn std::io::Read + Send>, buffer_bytes: usize) -> Self;
     pub fn from_cursor(bytes: Vec<u8>) -> Self;
-    // Не «съедает» данные: последующий Read обязан вернуть эти же байты в начале.
+    // Не «съевает» данные: последующий Read обязан вернуть эти же байты в начале.
+    // Повторные вызовы идемпотентны.
     pub fn read_head(&mut self, max_bytes: usize) -> Result<Vec<u8>, IoError>;
 }
 // ByteSource реализует std::io::Read.
@@ -345,8 +352,8 @@ pub fn render(input: IrStream, out: &mut dyn std::io::Write) -> Result<RenderSta
 **Задание:** реализуй `oryamd-core::source` (mmap/BufReader/Cursor, `read_head`) и общий модуль `oryamd-decoders::encoding` + `detect_format`/`DecoderRegistry`.
 
 **Требования:**
-1. `ByteSource::from_path`: для обычного файла — `memmap2` (если файл не пустой; пустой файл — `Cursor(Vec::new())`); при ошибке mmap — fallback на `BufReader` с `buffer_bytes`; `from_reader` заворачивает в `BufReader` с `buffer_bytes` (1–8 МиБ); `from_cursor` — `Cursor<Vec<u8>>`.
-2. `read_head(n)` возвращает до `n` байт, не теряя их для последующего `Read` (для Reader — внутренний префикс). `n` ограничен `HEAD_SNIFF_BYTES` при детекции формата; для определения кодировки допускается отдельное чтение образца ≤ 64 КиБ через тот же буфер.
+1. `ByteSource::from_path`: для обычного файла — `memmap2` (если файл не пустой; пустой файл — `Cursor(Vec::new())`), отображение хранится как `Cursor<memmap2::Mmap>`; при ошибке mmap — fallback на `BufReader` с `buffer_bytes`; `from_reader` заворачивает в `BufReader` с `buffer_bytes` (1–8 МиБ) и внутренним `PeekRead`-префиксом; `from_cursor` — `Cursor<Vec<u8>>`.
+2. `read_head(n)` возвращает до `n` байт, не теряя их для последующего `Read` (для `Reader` — replay-префикс внутри реализации `PeekRead`; повторные вызовы идемпотентны, в том числе после частичного `Read`). `n` ограничен `HEAD_SNIFF_BYTES` при детекции формата; для определения кодировки допускается отдельное чтение образца ≤ 64 КиБ через тот же буфер.
 3. `ByteSource` реализует `Read + Send`; ошибки чтения — `IoError` (не panic); тест на файл нулевого размера, отсутствующий файл (IoError), permission-denied (если воспроизводимо в тесте — игнорируй по ОС).
 4. `oryamd-decoders::encoding`:
    - определение кодировки: BOM UTF-8/UTF-16LE/UTF-16BE → `chardetng::EncodingDetector` по образцу ≤ 64 КиБ → fallback UTF-8;
