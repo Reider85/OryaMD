@@ -2,18 +2,22 @@
 //!
 //! A marker is recognised only at the beginning of a line, after leading
 //! spaces or tabs. Bullets are `• — - * ▪ ·`; ordered markers are `N.`, `N)`,
-//! Cyrillic `а)`–`я)` and `А)`–`Я)`, Latin `a)`–`z)` and `A)`–`Z)`, Roman `I.`
-//! and `§`. The `N.` form is ambiguous with a heading (§5.1), so it becomes a
-//! list only in a run of at least two consecutive numbered lines; every other
-//! ordered form forms a list even from one item.
+//! Cyrillic `а)`–`я)`, `ё)`, `А)`–`Я)`, `Ё)`, Latin `a)`–`z)` and `A)`–`Z)`,
+//! Roman `I.` and `§`. The `N.` form is ambiguous with a heading (§5.1), so it
+//! becomes a list only in a run of at least two consecutive numbered lines;
+//! every other ordered form forms a list even from one item.
 //!
 //! Nesting is taken from the leading indent (a tab counts as four spaces) and
-//! normalised by the median gap between distinct indents inside the current
-//! list run. `ListItem.depth` is zero-based and clamped to `0..=255`.
+//! normalised relative to the smallest indent of the current list run by the
+//! median gap between distinct indents, so the top level is always `depth = 0`
+//! even when the whole list is shifted right. Normalisation is deferred until
+//! the run ends, which keeps depths consistent across line windows.
+//! `ListItem.depth` is zero-based and clamped to `0..=255`.
 //! `[ ]`, `[x]` and `[X]` right after the marker set `task`; the exact marker
-//! token, including the checkbox, is kept in `original_marker`. Detected
-//! blocks are `SourceKind::Detected` with deterministic `confidence` (0.88 for
-//! a run, 0.86 for a single bullet) and `rule` annotations.
+//! token, including the original spaces/tabs before the checkbox, is kept in
+//! `original_marker`. Detected blocks are `SourceKind::Detected` with
+//! deterministic `confidence` (0.88 for a run, 0.86 for a single bullet) and
+//! `rule` annotations.
 //!
 //! MVP limitation: continuation lines are **not** glued to the previous item
 //! (that is ALPHA E6-6). An unmarked line that shares the raw paragraph with a
@@ -102,6 +106,7 @@ fn parse_marker(line: &str) -> Option<Marker> {
     } else if rest[first.len_utf8()..].starts_with(')')
         && (('а'..='я').contains(&first)
             || ('А'..='Я').contains(&first)
+            || matches!(first, 'ё' | 'Ё')
             || first.is_ascii_alphabetic())
     {
         (
@@ -128,6 +133,7 @@ fn parse_marker(line: &str) -> Option<Marker> {
         return None;
     }
     let mut text = tail.trim_start().to_owned();
+    let separator = &tail[..tail.len() - text.len()];
 
     let checkbox = if let Some(after) = text.strip_prefix("[ ]") {
         Some((false, "[ ]", after))
@@ -141,7 +147,7 @@ fn parse_marker(line: &str) -> Option<Marker> {
         if !after.is_empty() && !after.starts_with(char::is_whitespace) {
             return None;
         }
-        token.push(' ');
+        token.push_str(separator);
         token.push_str(marker);
         text = after.trim_start().to_owned();
     }
@@ -231,13 +237,17 @@ impl Session {
             .filter(|step| *step > 0)
             .collect();
         steps.sort_unstable();
-        let step = steps.first().copied().unwrap_or(0);
-        let step = if step == 0 { 4 } else { steps[steps.len() / 2] };
+        let base = indents.first().copied().unwrap_or(0);
+        let step = if steps.is_empty() {
+            4
+        } else {
+            steps[steps.len() / 2].max(1)
+        };
 
         let items: Vec<ListItem> = raw
             .iter()
             .map(|marker| ListItem {
-                depth: (marker.indent / step).min(255) as u8,
+                depth: (marker.indent.saturating_sub(base) / step).min(255) as u8,
                 task: marker.task,
                 blocks: vec![Block::new(
                     BlockKind::Paragraph {
@@ -582,5 +592,165 @@ mod tests {
         .expect("deep list");
         let (_, _, items) = list_kind(&deep.events[0]);
         assert_eq!(items[3].depth, 255);
+    }
+
+    #[test]
+    fn depth_is_relative_to_the_minimum_indent() {
+        let shifted_spaces = detect(&[line("    - a"), line("      - b"), line("        - c")])
+            .expect("shifted list");
+        let (_, _, items) = list_kind(&shifted_spaces.events[0]);
+        assert_eq!(
+            items.iter().map(|item| item.depth).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        let shifted_tabs =
+            detect(&[line("\t- a"), line("\t\t- b"), line("\t\t\t- c")]).expect("tab-shifted list");
+        let (_, _, items) = list_kind(&shifted_tabs.events[0]);
+        assert_eq!(
+            items.iter().map(|item| item.depth).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        let shifted_mixed = detect(&[line("  - a"), line("      - b"), line("      - c")])
+            .expect("mixed shifted list");
+        let (_, _, items) = list_kind(&shifted_mixed.events[0]);
+        assert_eq!(
+            items.iter().map(|item| item.depth).collect::<Vec<_>>(),
+            vec![0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn tab_nesting_produces_unit_depths() {
+        let found =
+            detect(&[line("- a"), line("\t- b"), line("\t\t- c")]).expect("tab-nested list");
+        let (_, _, items) = list_kind(&found.events[0]);
+        assert_eq!(
+            items.iter().map(|item| item.depth).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn checkbox_markers_keep_original_separator_whitespace() {
+        for (input, expected_marker, task, expected_text) in [
+            ("- [ ] done", "- [ ]", Some(false), "done"),
+            ("- [x] done", "- [x]", Some(true), "done"),
+            ("- [X] done", "- [X]", Some(true), "done"),
+            ("-\t[x] done", "-\t[x]", Some(true), "done"),
+            ("*  \t[ ] done", "*  \t[ ]", Some(false), "done"),
+            ("1)\t[X]\tdone", "1)\t[X]", Some(true), "done"),
+            ("-\t[x]", "-\t[x]", Some(true), ""),
+        ] {
+            let found = detect(&[line(input)]).unwrap_or_else(|| panic!("task list for {input:?}"));
+            let (_, _, items) = list_kind(&found.events[0]);
+            assert_eq!(items.len(), 1, "{input:?}");
+            assert_eq!(items[0].task, task, "{input:?}");
+            assert_eq!(item_text(&items[0]), expected_text, "{input:?}");
+            assert_eq!(
+                marker_tokens(&found.events[0]),
+                vec![expected_marker],
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn localized_yo_ordered_markers_are_supported() {
+        for marker in ["ё)", "Ё)"] {
+            assert!(is_marker_line(&format!("{marker} item")));
+            assert!(!is_decimal_numbered_line(&format!("{marker} item")));
+            let found = detect(&[line(&format!("{marker} item"))])
+                .unwrap_or_else(|| panic!("marker {marker} must be recognized"));
+            let (ordered, start, items) = list_kind(&found.events[0]);
+            assert!(ordered, "{marker}");
+            assert_eq!(start, 1, "{marker}");
+            assert_eq!(items.len(), 1, "{marker}");
+            assert_eq!(item_text(&items[0]), "item", "{marker}");
+            assert_eq!(marker_tokens(&found.events[0]), vec![marker], "{marker}");
+            assert_eq!(rule(&found.events[0]), Some(RULE_LIST_NUMBERED));
+        }
+
+        let series = detect(&[line("ё) one"), line("Ё) two")]).expect("ё/Ё series");
+        let (ordered, start, items) = list_kind(&series.events[0]);
+        assert!(ordered);
+        assert_eq!(start, 1);
+        assert_eq!(items.len(), 2);
+        assert_eq!(marker_tokens(&series.events[0]), vec!["ё)", "Ё)"]);
+    }
+
+    #[test]
+    fn empty_markers_single_bullet_series_and_start() {
+        assert!(detect(&[]).is_none());
+        assert!(detect(&[line("")]).is_none());
+
+        let bare = detect(&[line("-")]).expect("bare bullet");
+        let (ordered, _, items) = list_kind(&bare.events[0]);
+        assert!(!ordered);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].depth, 0);
+        assert_eq!(item_text(&items[0]), "");
+        assert_eq!(marker_tokens(&bare.events[0]), vec!["-"]);
+
+        let trailing_space = detect(&[line("- ")]).expect("empty bullet item");
+        let (_, _, items) = list_kind(&trailing_space.events[0]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(item_text(&items[0]), "");
+
+        assert!(detect(&[line("1.")]).is_none());
+        let empty_series = detect(&[line("1."), line("2.")]).expect("empty numbered series");
+        let (ordered, start, items) = list_kind(&empty_series.events[0]);
+        assert!(ordered);
+        assert_eq!(start, 1);
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item_text(item).is_empty()));
+        assert_eq!(marker_tokens(&empty_series.events[0]), vec!["1.", "2."]);
+
+        let numbered_start = detect(&[line("10) a"), line("11) b")]).expect("numbered run");
+        let (ordered, start, items) = list_kind(&numbered_start.events[0]);
+        assert!(ordered);
+        assert_eq!(start, 10);
+        assert_eq!(items.len(), 2);
+        assert_eq!(item_text(&items[0]), "a");
+        assert_eq!(marker_tokens(&numbered_start.events[0]), vec!["10)", "11)"]);
+
+        let tab_separated = detect(&[line("-\ta"), line("-\tb")]).expect("tab-separated run");
+        assert_eq!(marker_tokens(&tab_separated.events[0]), vec!["-", "-"]);
+        let (_, _, items) = list_kind(&tab_separated.events[0]);
+        assert_eq!(item_text(&items[0]), "a");
+        assert_eq!(item_text(&items[1]), "b");
+    }
+
+    #[test]
+    fn session_preserves_relative_depths_and_tokens_across_windows() {
+        let lines: Vec<String> = (0..14)
+            .map(|index| {
+                let indent = if index % 2 == 0 { "    " } else { "      " };
+                let checkbox = if index % 2 == 0 { "[x]" } else { "[ ]" };
+                format!("{indent}-\t{checkbox} item {index}")
+            })
+            .collect();
+        let (mut session, consumed) = Session::start(&lines[..3]).expect("shifted list");
+        assert_eq!(consumed, 3);
+        for line in &lines[3..] {
+            assert!(session.push_line(line));
+        }
+        let event = session.finish();
+        let (_, _, items) = list_kind(&event);
+        assert_eq!(items.len(), 14);
+        assert_eq!(
+            items.iter().map(|item| item.depth).collect::<Vec<_>>(),
+            (0..14)
+                .map(|index| u8::from(index % 2 != 0))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            marker_tokens(&event),
+            (0..14)
+                .map(|index| format!("-\t{}", if index % 2 == 0 { "[x]" } else { "[ ]" }))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(item_text(&items[0]), "item 0");
     }
 }
