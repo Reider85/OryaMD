@@ -89,53 +89,84 @@ pub fn sniff_delimiter(head: &[u8]) -> Option<u8> {
 
 /// Classifies a head sample using content signatures, then the extension.
 ///
-/// Content wins when it contradicts the extension. Plain non-binary input
-/// falls back to TXT; an unknown extension without signatures is unsupported.
+/// Content wins when it contradicts the extension. Signatures are checked on
+/// ASCII-compatible bytes without requiring valid UTF-8: HTML tags and CSV
+/// delimiters are ASCII, so Windows-1251 HTML/CSV without a BOM is detected by
+/// content even with a wrong extension. A leading BOM selects UTF-8/UTF-16
+/// decoding (with BOM removal) before signature checks. Binary payloads are
+/// rejected both with and without a BOM: NUL or more than 10% C0 control bytes
+/// in the raw or decoded text, or more than 10% U+FFFD replacement characters
+/// in a BOM-decoded head.
+///
+/// Empty input has no signatures and follows the extension: `.txt` or no
+/// extension yields [`FileFormat::Txt`], `.csv` yields [`FileFormat::Csv`],
+/// `.html`/`.htm` yields [`FileFormat::Html`], and any other extension is
+/// unsupported.
 pub fn classify_head(head: &[u8], ext: Option<&str>) -> Result<FileFormat, DecodeError> {
-    let has_bom = bom_encoding(head).is_some();
-    if !has_bom && is_binary(head) {
-        tracing::debug!(
-            target: "oryamd_decoders::detect",
-            "binary head rejected without a text BOM"
-        );
-        return Err(unsupported("binary input without a text BOM"));
-    }
-    let decoded = if has_bom {
-        decode_sample_auto(head)
-    } else {
-        None
-    };
-    let text_bytes = decoded.as_deref().map_or(head, |text| text.as_bytes());
-    let text = match std::str::from_utf8(text_bytes) {
-        Ok(text) => text,
-        Err(_) => {
-            tracing::warn!(
+    let ext = ext.map(|value| value.to_ascii_lowercase());
+    let (signature, format) = if bom_encoding(head).is_some() {
+        let Some(text) = decode_sample_auto(head) else {
+            return Err(unsupported("BOM head could not be decoded"));
+        };
+        if is_binary(text.as_bytes())
+            || excessive_replacements(&text)
+            || (head.starts_with(&[0xEF, 0xBB, 0xBF]) && is_binary(&head[3..]))
+        {
+            tracing::debug!(
                 target: "oryamd_decoders::detect",
-                "head sample is not valid UTF-8; content signatures were skipped"
+                "binary BOM head rejected"
             );
-            ""
+            return Err(unsupported("binary input with a text BOM"));
         }
-    };
-    let format = if is_html_signature(text) {
-        FileFormat::Html
-    } else if sniff_delimiter(text_bytes).is_some() {
-        FileFormat::Csv
+        let format = classify_signature(&text, text.as_bytes(), ext.as_deref())?;
+        (text, format)
     } else {
-        match ext {
-            Some("csv") => FileFormat::Csv,
-            Some("html" | "htm") => FileFormat::Html,
-            Some("txt") | None => FileFormat::Txt,
-            Some(other) => return Err(unsupported(format!("unknown extension: {other}"))),
+        if is_binary(head) {
+            tracing::debug!(
+                target: "oryamd_decoders::detect",
+                "binary head rejected without a text BOM"
+            );
+            return Err(unsupported("binary input without a text BOM"));
         }
+        // ASCII (< 0x80) is never a UTF-8 continuation byte, so lossy decoding
+        // preserves every HTML tag and CSV delimiter even in non-UTF-8 text.
+        let text = String::from_utf8_lossy(head);
+        let format = classify_signature(&text, head, ext.as_deref())?;
+        (text.into_owned(), format)
     };
     tracing::debug!(
         target: "oryamd_decoders::detect",
-        extension = ext.unwrap_or("<none>"),
-        head = oryamd_core::bounded_fragment(text, 200),
+        extension = ext.as_deref().unwrap_or("<none>"),
+        head = oryamd_core::bounded_fragment(&signature, 200),
         format = format_id(format),
         "format detected"
     );
     Ok(format)
+}
+
+fn classify_signature(
+    text: &str,
+    delimiter_bytes: &[u8],
+    ext: Option<&str>,
+) -> Result<FileFormat, DecodeError> {
+    if is_html_signature(text) {
+        return Ok(FileFormat::Html);
+    }
+    if sniff_delimiter(delimiter_bytes).is_some() {
+        return Ok(FileFormat::Csv);
+    }
+    match ext {
+        Some("csv") => Ok(FileFormat::Csv),
+        Some("html" | "htm") => Ok(FileFormat::Html),
+        Some("txt") | None => Ok(FileFormat::Txt),
+        Some(other) => Err(unsupported(format!("unknown extension: {other}"))),
+    }
+}
+
+/// Returns `true` when more than 10% of decoded characters are U+FFFD.
+fn excessive_replacements(text: &str) -> bool {
+    let total = text.chars().count();
+    total > 0 && text.chars().filter(|&ch| ch == '\u{FFFD}').count() * 10 > total
 }
 
 /// Stable decoder id associated with a detected format.
@@ -199,7 +230,52 @@ fn count_fields(line: &[u8], delimiter: u8) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use oryamd_core::{render, ByteSource, DecodeCfg};
+
     use super::*;
+    use crate::DecoderRegistry;
+
+    fn cp1251(text: &str) -> Vec<u8> {
+        encoding_rs::WINDOWS_1251.encode(text).0.into_owned()
+    }
+
+    fn utf16_with_bom(text: &str, little_endian: bool) -> Vec<u8> {
+        let mut bytes = if little_endian {
+            vec![0xFF, 0xFE]
+        } else {
+            vec![0xFE, 0xFF]
+        };
+        for unit in text.encode_utf16() {
+            if little_endian {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&unit.to_be_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn russian_text() -> String {
+        "Это пример русского текста в кодировке Windows-1251. \
+         Он содержит достаточно букв и слов, чтобы определить кодировку \
+         статистическим методом. Привет мир, как дела?"
+            .repeat(4)
+    }
+
+    fn decode_rendered(bytes: Vec<u8>, path: &Path) -> String {
+        let registry = DecoderRegistry::new();
+        let format = detect_format(registry.as_slice(), Some(path), &bytes).expect("detect");
+        let stream = registry
+            .get(format_id(format))
+            .expect("decoder")
+            .decode(ByteSource::from_cursor(bytes), &DecodeCfg::default())
+            .expect("decode");
+        let mut output = Vec::new();
+        render(stream, &mut output).expect("render");
+        String::from_utf8(output).expect("utf8")
+    }
 
     #[test]
     fn html_signatures_ignore_case_and_leading_space() {
@@ -231,6 +307,7 @@ mod tests {
         assert!(!is_binary(b""));
         assert!(!is_binary(b"plain text\n"));
         assert!(classify_head(b"a\0b", Some("txt")).is_err());
+        assert!(classify_head(&[0x01; 64], Some("txt")).is_err());
     }
 
     #[test]
@@ -261,6 +338,8 @@ mod tests {
         assert_eq!(classify_head(b"", Some("txt")).unwrap(), FileFormat::Txt);
         assert_eq!(classify_head(b"", Some("csv")).unwrap(), FileFormat::Csv);
         assert_eq!(classify_head(b"", Some("html")).unwrap(), FileFormat::Html);
+        assert_eq!(classify_head(b"", Some("htm")).unwrap(), FileFormat::Html);
+        assert!(classify_head(b"", Some("bin")).is_err());
         assert!(classify_head(b"", Some("docx")).is_err());
     }
 
@@ -279,5 +358,131 @@ mod tests {
         let mut head = vec![0xFF, 0xFE];
         head.extend_from_slice(&utf16_html);
         assert_eq!(classify_head(&head, Some("txt")).unwrap(), FileFormat::Html);
+    }
+
+    #[test]
+    fn bom_csv_and_both_utf16_byte_orders_are_classified() {
+        let mut utf8_csv = vec![0xEF, 0xBB, 0xBF];
+        utf8_csv.extend_from_slice(b"a,b\nc,d\n");
+        assert_eq!(
+            classify_head(&utf8_csv, Some("txt")).unwrap(),
+            FileFormat::Csv
+        );
+
+        for little_endian in [true, false] {
+            assert_eq!(
+                classify_head(
+                    &utf16_with_bom("<table><tr><td>x</td></tr></table>", little_endian),
+                    Some("csv")
+                )
+                .unwrap(),
+                FileFormat::Html
+            );
+            assert_eq!(
+                classify_head(&utf16_with_bom("a,b\nc,d\n", little_endian), Some("html")).unwrap(),
+                FileFormat::Csv
+            );
+        }
+
+        // A leading U+FEFF in the decoded text must not hide the HTML signature.
+        let extra_bom = utf16_with_bom("\u{feff}<p>text</p>", true);
+        assert_eq!(
+            classify_head(&extra_bom, Some("txt")).unwrap(),
+            FileFormat::Html
+        );
+    }
+
+    #[test]
+    fn binary_input_with_bom_is_rejected() {
+        let mut utf8_nul = vec![0xEF, 0xBB, 0xBF];
+        utf8_nul.extend_from_slice(&[b'<', b'p', b'>', 0, 0, 0]);
+        assert!(classify_head(&utf8_nul, Some("txt")).is_err());
+
+        let mut utf8_invalid = vec![0xEF, 0xBB, 0xBF];
+        utf8_invalid.extend_from_slice(&[0xFF; 40]);
+        assert!(classify_head(&utf8_invalid, Some("txt")).is_err());
+
+        let mut utf16_controls = vec![0xFF, 0xFE];
+        for _ in 0..64 {
+            utf16_controls.extend_from_slice(&[0x01, 0x00]);
+        }
+        assert!(classify_head(&utf16_controls, Some("txt")).is_err());
+
+        // Unpaired UTF-16 surrogates decode to more than 10% U+FFFD.
+        let mut utf16_surrogates = vec![0xFE, 0xFF];
+        for _ in 0..64 {
+            utf16_surrogates.extend_from_slice(&[0xD8, 0x00]);
+        }
+        assert!(classify_head(&utf16_surrogates, Some("txt")).is_err());
+    }
+
+    #[test]
+    fn windows_1251_html_and_csv_with_wrong_extension() {
+        let cyrillic = russian_text();
+        let path = Path::new("input.txt");
+
+        for markup in [
+            format!("<!DOCTYPE html><html lang=\"ru\"><body><p>{cyrillic}</p></body></html>"),
+            format!("  <p>{cyrillic}</p>"),
+            format!("<table><tr><td>{cyrillic}</td></tr></table>"),
+        ] {
+            let bytes = cp1251(&markup);
+            for ext in [Some("txt"), Some("csv"), Some("html")] {
+                assert_eq!(
+                    classify_head(&bytes, ext).expect("classify"),
+                    FileFormat::Html,
+                    "ext {ext:?}"
+                );
+            }
+            assert!(decode_rendered(bytes, path).contains(&cyrillic));
+        }
+
+        for (separator, delimiter) in [(',', b','), (';', b';')] {
+            let source =
+                format!("\"{cyrillic}\"{separator}значение\n\"{cyrillic}\"{separator}другое\n");
+            let bytes = cp1251(&source);
+            assert_eq!(sniff_delimiter(&bytes), Some(delimiter));
+            for ext in [Some("txt"), Some("html"), Some("csv")] {
+                assert_eq!(
+                    classify_head(&bytes, ext).expect("classify"),
+                    FileFormat::Csv,
+                    "ext {ext:?}"
+                );
+            }
+            let rendered = decode_rendered(bytes, path);
+            assert!(rendered.contains(&cyrillic));
+            assert!(rendered.contains("значение"));
+        }
+    }
+
+    #[test]
+    fn detection_is_stable_and_extension_case_insensitive() {
+        let cyrillic = russian_text();
+        let cases: Vec<(Vec<u8>, Option<&str>, FileFormat)> = vec![
+            (
+                cp1251(&format!("<p>{cyrillic}</p>")),
+                Some("TXT"),
+                FileFormat::Html,
+            ),
+            (
+                cp1251(&format!("\"{cyrillic}\",x\n\"{cyrillic}\",y\n")),
+                Some("HTML"),
+                FileFormat::Csv,
+            ),
+            (
+                b"<html><body>x</body></html>".to_vec(),
+                Some("CSV"),
+                FileFormat::Html,
+            ),
+            (b"a,b\nc,d\n".to_vec(), Some("HTML"), FileFormat::Csv),
+            (b"plain text".to_vec(), Some("TXT"), FileFormat::Txt),
+            (vec![], Some("HTML"), FileFormat::Html),
+        ];
+        for (head, ext, expected) in cases {
+            for _ in 0..5 {
+                assert_eq!(classify_head(&head, ext).expect("classify"), expected);
+            }
+        }
+        assert!(classify_head(b"plain text", Some("BIN")).is_err());
     }
 }

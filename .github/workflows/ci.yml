@@ -72,8 +72,12 @@ jobs:
         if: ${{ !matrix.run_tests }}
         run: ./target/${{ matrix.target }}/debug/oryamd formats
 
+  # macOS verification strategy: no native arm64 runner is used. Workspace tests
+  # and the smoke test run on Intel (macos-15-intel); both x86_64 and aarch64
+  # release binaries are built and combined into universal2 via lipo, whose
+  # architecture list is verified below.
   macos-universal2:
-    name: Test and universal2 build (macos-15-intel)
+    name: Test and universal2 build (lipo, Intel smoke)
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -90,13 +94,18 @@ jobs:
       - name: Build aarch64 release
         run: cargo build --workspace --locked --release --target aarch64-apple-darwin
       - name: Create and verify universal2 binary
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p target/universal2-apple-darwin/release
           lipo -create \
             target/x86_64-apple-darwin/release/oryamd \
             target/aarch64-apple-darwin/release/oryamd \
             -output target/universal2-apple-darwin/release/oryamd
           lipo -info target/universal2-apple-darwin/release/oryamd
+          archs="$(lipo -archs target/universal2-apple-darwin/release/oryamd)"
+          echo "universal2 architectures: $archs"
+          [[ "$archs" == *x86_64* && "$archs" == *arm64* ]]
           file target/universal2-apple-darwin/release/oryamd
           ./target/universal2-apple-darwin/release/oryamd formats
 
@@ -126,13 +135,31 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p oryamd-cli --test golden table_completeness_meets_threshold --locked -- --exact --nocapture 2>&1 | tee corpus-metrics.log
-          sed -n '/^## Table completeness/,/^{"total_completeness"/p' corpus-metrics.log > corpus-metrics.md
-          grep -q '^{"total_completeness"' corpus-metrics.md
-          {
-            echo "### Corpus metrics"
-            echo
-            cat corpus-metrics.md
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          lines = pathlib.Path("corpus-metrics.log").read_text(encoding="utf-8").splitlines()
+          metric_lines = [line for line in lines if line.startswith('{"total_completeness":')]
+          if len(metric_lines) != 1:
+              raise SystemExit(f"expected one completeness metric line, found {len(metric_lines)}")
+          metrics = json.loads(metric_lines[0])
+          ratio = float(metrics["total_completeness"])
+          if ratio < 0.70:
+              raise SystemExit(f"table completeness {ratio:.4f} is below the 0.70 threshold")
+
+          rows = [line for line in lines if line.startswith("| ") and " | " in line]
+          summary = pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"])
+          with summary.open("a", encoding="utf-8") as out:
+              out.write("### Corpus metrics\n\n")
+              out.write("## Table completeness\n\n")
+              for line in rows:
+                  out.write(line + "\n")
+              out.write("\n")
+              out.write(f"Total completeness: {ratio:.4f} (threshold 0.70)\n\n")
+              out.write("```json\n" + json.dumps(metrics, indent=2) + "\n```\n")
+          PY
 
   coverage:
     name: Coverage

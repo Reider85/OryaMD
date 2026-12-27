@@ -1,6 +1,7 @@
 //! Golden corpus and table completeness metric tests.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use oryamd_core::{
     run_pipeline, AnnotationValue, Annotations, BlockKind, ByteSource, ConvertOptions, DecodeCfg,
     DecodeError, DetectCfg, DetectMode, Format, IrEvent, OutputTarget, PipelineHooks, Span,
-    Unsupported, ANNOTATION_HAS_HEADER, BUFFER_DEFAULT_BYTES,
+    TableChunk, TableChunkValidator, Unsupported, ANNOTATION_HAS_HEADER, BUFFER_DEFAULT_BYTES,
 };
 use oryamd_decoders::DecoderRegistry;
 use serde::Deserialize;
@@ -27,6 +28,9 @@ struct ManifestCase {
     size_class: String,
     #[serde(default)]
     categories: Vec<String>,
+    /// Whether this case must have a `.expected.tables.json` sidecar.
+    #[serde(default)]
+    expect_tables: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -77,12 +81,19 @@ fn case_paths(case: &ManifestCase) -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
-fn bless_enabled() -> bool {
-    let blessed = std::env::var_os("BLESS_GOLDEN").is_some_and(|value| !value.is_empty());
-    if blessed && std::env::var_os("CI").is_some() {
+fn bless_enabled_from_env(bless: Option<&OsStr>, ci: Option<&OsStr>) -> bool {
+    let blessed = bless.is_some_and(|value| !value.is_empty());
+    if blessed && ci.is_some() {
         panic!("BLESS_GOLDEN must not be set in CI");
     }
     blessed
+}
+
+fn bless_enabled() -> bool {
+    bless_enabled_from_env(
+        std::env::var_os("BLESS_GOLDEN").as_deref(),
+        std::env::var_os("CI").as_deref(),
+    )
 }
 
 fn pipeline_hooks(registry: &Arc<DecoderRegistry>) -> PipelineHooks {
@@ -159,6 +170,23 @@ fn check_output(case_name: &str, output: Vec<u8>) -> Vec<u8> {
     output
 }
 
+fn assert_golden_present(case_name: &str, golden: &Path, bless: bool) {
+    assert!(
+        golden.is_file() || bless,
+        "missing golden for case {case_name}: {} (golden mismatch must fail, not skip)",
+        golden.display()
+    );
+}
+
+fn assert_golden_matches(case_name: &str, expected: &[u8], actual: &[u8]) {
+    if actual != expected {
+        panic!(
+            "golden mismatch for case {case_name}\n{}",
+            unified_diff(expected, actual)
+        );
+    }
+}
+
 #[test]
 fn golden_cases_match_byte_for_byte() {
     let manifest = load_manifest();
@@ -173,12 +201,7 @@ fn golden_cases_match_byte_for_byte() {
             case.id,
             input.display()
         );
-        assert!(
-            golden.is_file() || bless,
-            "missing golden for case {}: {}",
-            case.id,
-            golden.display()
-        );
+        assert_golden_present(&case.id, &golden, bless);
 
         let actual = check_output(&case.id, convert_in_process(&input, None));
 
@@ -188,51 +211,61 @@ fn golden_cases_match_byte_for_byte() {
             let expected = fs::read(&golden).unwrap_or_else(|error| {
                 panic!("failed to read golden {}: {error}", golden.display())
             });
-            if actual != expected {
-                panic!(
-                    "golden mismatch for case {}\n{}",
-                    case.id,
-                    unified_diff(&expected, &actual)
-                );
-            }
+            assert_golden_matches(&case.id, &expected, &actual);
         }
     }
 }
 
 #[test]
 fn html_selector_case_matches() {
-    let input = corpus_root().join("html").join("html_13_selector.html");
-    let golden = corpus_root()
-        .join("html")
-        .join("html_13_selector.selector.golden.md");
     let bless = bless_enabled();
+    let cases = [
+        (
+            "html_13_selector",
+            ".content",
+            "html_13_selector.selector.golden.md",
+        ),
+        (
+            "html_26_void_selector.pick",
+            ".pick",
+            "html_26_void_selector.pick.golden.md",
+        ),
+        (
+            "html_26_void_selector.rule",
+            "#rule",
+            "html_26_void_selector.rule.golden.md",
+        ),
+    ];
+    for (case_id, selector, golden_name) in cases {
+        let input_name = match case_id {
+            "html_13_selector" => "html_13_selector.html",
+            _ => "html_26_void_selector.html",
+        };
+        let input = corpus_root().join("html").join(input_name);
+        let golden = corpus_root().join("html").join(golden_name);
+        assert!(
+            input.is_file(),
+            "missing selector input: {}",
+            input.display()
+        );
+        assert_golden_present(case_id, &golden, bless);
 
-    assert!(
-        input.is_file(),
-        "missing selector input: {}",
-        input.display()
-    );
-    assert!(
-        golden.is_file() || bless,
-        "missing selector golden: {}",
-        golden.display()
-    );
+        let actual = check_output(case_id, convert_in_process(&input, Some(selector)));
 
-    let actual = check_output(
-        "html_13_selector",
-        convert_in_process(&input, Some(".content")),
-    );
-
-    if bless {
-        write_golden(&golden, &actual);
-    } else {
-        let expected = fs::read(&golden)
-            .unwrap_or_else(|error| panic!("failed to read {}: {error}", golden.display()));
-        if actual != expected {
-            panic!(
-                "selector golden mismatch for html_13_selector\n{}",
-                unified_diff(&expected, &actual)
-            );
+        if bless {
+            write_golden(&golden, &actual);
+        } else {
+            let expected = fs::read(&golden)
+                .unwrap_or_else(|error| panic!("failed to read {}: {error}", golden.display()));
+            assert_golden_matches(case_id, &expected, &actual);
+            let markdown = String::from_utf8(actual).expect("selector output is utf8");
+            if case_id.starts_with("html_26_void_selector") {
+                assert!(
+                    !markdown.contains("should not be selected")
+                        && !markdown.contains("also not selected"),
+                    "selector {selector} swallowed following paragraphs: {markdown:?}"
+                );
+            }
         }
     }
 }
@@ -258,12 +291,25 @@ fn check_tree_sizes(dir: &Path) {
     }
 }
 
+fn check_sidecar(sidecar: &Path) {
+    let text = fs::read_to_string(sidecar)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", sidecar.display()));
+    let parsed: ExpectedTables = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("failed to parse {}: {error}", sidecar.display()));
+    assert!(
+        !parsed.tables.is_empty(),
+        "sidecar {} has no tables",
+        sidecar.display()
+    );
+}
+
 #[test]
 fn corpus_shape_is_valid() {
     let manifest = load_manifest();
     let bless = bless_enabled();
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut all_categories: BTreeMap<String, ()> = BTreeMap::new();
+    let mut categories_by_format: BTreeMap<&str, BTreeMap<String, ()>> = BTreeMap::new();
+    let mut encodings_by_format: BTreeMap<&str, BTreeMap<String, ()>> = BTreeMap::new();
 
     for case in &manifest.case {
         *counts.entry(case.format.as_str()).or_insert(0) += 1;
@@ -293,9 +339,16 @@ fn corpus_shape_is_valid() {
             "case {} has no categories",
             case.id
         );
+        let categories = categories_by_format
+            .entry(case.format.as_str())
+            .or_default();
         for category in &case.categories {
-            all_categories.insert(category.clone(), ());
+            categories.insert(category.clone(), ());
         }
+        encodings_by_format
+            .entry(case.format.as_str())
+            .or_default()
+            .insert(case.encoding.clone(), ());
 
         let (input, golden, sidecar) = case_paths(case);
         assert!(
@@ -304,24 +357,17 @@ fn corpus_shape_is_valid() {
             case.id,
             input.display()
         );
-        if !bless {
+        assert_golden_present(&case.id, &golden, bless);
+        if case.expect_tables {
             assert!(
-                golden.is_file(),
-                "missing golden for case {}: {}",
+                sidecar.is_file(),
+                "case {} expects tables but has no sidecar: {}",
                 case.id,
-                golden.display()
-            );
-        }
-        if sidecar.is_file() {
-            let text = fs::read_to_string(&sidecar)
-                .unwrap_or_else(|error| panic!("failed to read {}: {error}", sidecar.display()));
-            let parsed: ExpectedTables = serde_json::from_str(&text)
-                .unwrap_or_else(|error| panic!("failed to parse {}: {error}", sidecar.display()));
-            assert!(
-                !parsed.tables.is_empty(),
-                "sidecar {} has no tables",
                 sidecar.display()
             );
+            check_sidecar(&sidecar);
+        } else if sidecar.is_file() {
+            check_sidecar(&sidecar);
         }
     }
 
@@ -330,34 +376,115 @@ fn corpus_shape_is_valid() {
         assert!(count >= 20, "format {format} has only {count} cases");
     }
 
-    for required in [
-        "heading",
-        "numbered",
-        "underlined",
-        "list",
-        "bullet",
-        "nested",
-        "checkboxes",
-        "table",
-        "separator",
-        "pseudo_table",
-        "multiple",
-        "selector",
-        "malformed",
-        "crlf",
-        "bom",
-        "cyrillic",
-        "empty",
-        "whitespace",
-        "long_lines",
-        "quotes",
-        "ragged",
-        "encoding",
-    ] {
-        assert!(
-            all_categories.contains_key(required),
-            "corpus is missing required category {required}"
-        );
+    let required_categories: [(&str, &[&str]); 3] = [
+        (
+            "txt",
+            &[
+                "heading",
+                "underlined",
+                "numbered",
+                "list",
+                "bullet",
+                "nested",
+                "checkboxes",
+                "table",
+                "separator",
+                "pseudo_table",
+                "multiple",
+                "malformed",
+                "crlf",
+                "bom",
+                "encoding",
+                "cyrillic",
+                "empty",
+                "whitespace",
+                "long_lines",
+            ],
+        ),
+        (
+            "csv",
+            &[
+                "comma",
+                "semicolon",
+                "tsv",
+                "quotes",
+                "ragged",
+                "crlf",
+                "bom",
+                "encoding",
+                "cyrillic",
+                "empty",
+                "long_lines",
+                "malformed",
+            ],
+        ),
+        (
+            "html",
+            &[
+                "headings",
+                "paragraphs",
+                "inline",
+                "links",
+                "images",
+                "list",
+                "nested",
+                "table",
+                "code",
+                "selector",
+                "entities",
+                "malformed",
+                "crlf",
+                "bom",
+                "encoding",
+                "cyrillic",
+                "empty",
+                "mixed",
+            ],
+        ),
+    ];
+    for (format, required) in required_categories {
+        for category in required {
+            assert!(
+                categories_by_format
+                    .get(format)
+                    .is_some_and(|present| present.contains_key(*category)),
+                "format {format} is missing required category {category}"
+            );
+        }
+    }
+
+    let required_encodings: [(&str, &[&str]); 3] = [
+        (
+            "txt",
+            &[
+                "utf8",
+                "utf8_bom",
+                "utf16le_bom",
+                "utf16be_bom",
+                "windows1251",
+            ],
+        ),
+        (
+            "csv",
+            &[
+                "utf8",
+                "utf8_bom",
+                "utf16le_bom",
+                "utf16be_bom",
+                "windows1251",
+            ],
+        ),
+        ("html", &["utf8", "utf8_bom", "windows1251"]),
+    ];
+    for (format, required) in required_encodings {
+        for encoding in required {
+            assert!(
+                encodings_by_format
+                    .get(format)
+                    .is_some_and(|present| present.contains_key(*encoding)),
+                "format {format} is missing required encoding {encoding}"
+            );
+        }
     }
 
     check_tree_sizes(&corpus_root());
@@ -592,13 +719,16 @@ fn table_completeness_meets_threshold() {
     let mut total = CaseScore::default();
 
     for case in &manifest.case {
-        if !matches!(case.format.as_str(), "txt" | "csv") {
+        if !case.expect_tables || !matches!(case.format.as_str(), "txt" | "csv") {
             continue;
         }
         let (input, _, sidecar) = case_paths(case);
-        if !sidecar.is_file() {
-            continue;
-        }
+        assert!(
+            sidecar.is_file(),
+            "case {} expects tables but has no sidecar: {}",
+            case.id,
+            sidecar.display()
+        );
         assert!(
             input.is_file(),
             "missing input for case {}: {}",
@@ -643,4 +773,190 @@ fn table_completeness_meets_threshold() {
         ratio >= 0.70,
         "table completeness {ratio:.4} is below the 0.70 threshold"
     );
+}
+
+#[test]
+fn missing_or_corrupted_golden_fails_instead_of_skipping() {
+    let missing = corpus_root().join("txt").join("nonexistent.golden.md");
+    let result = std::panic::catch_unwind(|| assert_golden_present("missing", &missing, false));
+    assert!(result.is_err(), "missing golden must fail, not skip");
+
+    let corrupted =
+        std::panic::catch_unwind(|| assert_golden_matches("corrupted", b"expected", b"actual"));
+    assert!(corrupted.is_err(), "corrupted golden must fail, not skip");
+
+    // Blessing is still allowed locally, but never in CI.
+    assert!(!bless_enabled_from_env(None, None));
+    assert!(bless_enabled_from_env(Some(OsStr::new("1")), None));
+    let bless_in_ci = std::panic::catch_unwind(|| {
+        bless_enabled_from_env(Some(OsStr::new("1")), Some(OsStr::new("1")))
+    });
+    assert!(bless_in_ci.is_err(), "BLESS_GOLDEN in CI must panic");
+}
+
+#[test]
+fn ci_workflow_does_not_bless_golden() {
+    let workflow = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join(".github")
+        .join("workflows")
+        .join("ci.yml");
+    let text = fs::read_to_string(&workflow)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", workflow.display()));
+    let mut has_guard = false;
+    for line in text.lines().filter(|line| line.contains("BLESS_GOLDEN")) {
+        if line.contains("${BLESS_GOLDEN:-}") {
+            has_guard = true;
+        } else {
+            assert!(
+                !line.contains("BLESS_GOLDEN=")
+                    && (line.contains("must not be set in CI")
+                        || line.trim_start().starts_with('#')),
+                "CI must never set BLESS_GOLDEN: {line}"
+            );
+        }
+    }
+    assert!(has_guard, "CI workflow must keep the BLESS_GOLDEN guard");
+}
+
+fn assert_table_row_pipes(markdown: &str, columns: usize) {
+    let lines: Vec<&str> = markdown
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .collect();
+    assert!(!lines.is_empty(), "no table lines in {markdown:?}");
+    for line in lines {
+        assert_eq!(
+            line.matches('|').count(),
+            columns + 1,
+            "broken {columns}-column row: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn regression_cases_hold_their_invariants() {
+    // BF-04: outer pipes must not add phantom columns.
+    let outer = convert_in_process(
+        &corpus_root()
+            .join("txt")
+            .join("txt_27_outer_pipe_table.txt"),
+        None,
+    );
+    let outer = String::from_utf8(outer).expect("utf8");
+    assert!(outer.contains("| a | b |"), "{outer:?}");
+    assert!(outer.contains("| --- | :---: |"), "{outer:?}");
+    assert_eq!(outer.lines().count(), 4, "{outer:?}");
+    assert_table_row_pipes(&outer, 2);
+
+    // BF-05: a >8-row table in one raw paragraph stays one table.
+    let long = convert_in_process(
+        &corpus_root().join("txt").join("txt_28_table_long.txt"),
+        None,
+    );
+    let long = String::from_utf8(long).expect("utf8");
+    assert_eq!(long.lines().count(), 22, "{long:?}");
+    for index in 0..20 {
+        assert!(
+            long.lines()
+                .any(|line| line == format!("| row{index} | {index} |")),
+            "missing row{index} in {long:?}"
+        );
+    }
+    assert_table_row_pipes(&long, 2);
+
+    // BF-07: multiline CSV cell renders as <br> without breaking the row.
+    let csv = convert_in_process(
+        &corpus_root().join("csv").join("csv_26_multiline_cell.csv"),
+        None,
+    );
+    assert!(!csv.contains(&b'\r'));
+    let csv = String::from_utf8(csv).expect("utf8");
+    assert!(csv.contains("| Ann | line one<br>line two |"), "{csv:?}");
+    assert_eq!(csv.lines().count(), 4, "{csv:?}");
+    assert_table_row_pipes(&csv, 2);
+
+    // BF-01: <pre><code class="language-..."> emits a fenced code block.
+    let pre = convert_in_process(
+        &corpus_root().join("html").join("html_25_pre_code.html"),
+        None,
+    );
+    assert!(!pre.contains(&b'\r'));
+    let pre = String::from_utf8(pre).expect("utf8");
+    assert!(pre.starts_with("```rust\n"), "{pre:?}");
+    assert!(pre.contains("    let x = 1 < 2;\n"), "{pre:?}");
+    assert!(pre.contains("println!(\"{x}\");"), "{pre:?}");
+    assert!(pre.contains("\n```\n\nafter"), "{pre:?}");
+}
+
+#[test]
+fn long_table_is_chunked_by_row_limit_with_stable_metadata() {
+    let mut csv = String::from("Name,Value\n");
+    for index in 0..20 {
+        csv.push_str(&format!("row{index},{index}\n"));
+    }
+    let source = ByteSource::from_cursor(csv.into_bytes());
+    let options = ConvertOptions {
+        format: Format::Csv,
+        threads: 1,
+        detect: DetectMode::Auto,
+        html_selector: None,
+        output: OutputTarget::Stdout,
+    };
+    let decode_cfg = DecodeCfg {
+        table_chunk_rows: 8,
+        ..DecodeCfg::default()
+    };
+    let chunks = Arc::new(Mutex::new(Vec::<TableChunk>::new()));
+    let sink = Arc::clone(&chunks);
+    let registry = Arc::new(DecoderRegistry::new());
+    let hooks = pipeline_hooks(&registry).with_work(Box::new(move |event: IrEvent| {
+        if let IrEvent::TableChunk(chunk) = &event {
+            sink.lock().expect("chunk sink lock").push(chunk.clone());
+        }
+        event
+    }));
+    let mut out = Vec::new();
+    run_pipeline(
+        source,
+        None,
+        &options,
+        &decode_cfg,
+        &DetectCfg::default(),
+        hooks,
+        &mut out,
+    )
+    .expect("pipeline succeeds");
+
+    let chunks = chunks.lock().expect("chunk sink lock").clone();
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|chunk| chunk.rows.len())
+            .collect::<Vec<_>>(),
+        vec![8, 8, 4]
+    );
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|chunk| (chunk.is_first, chunk.is_last))
+            .collect::<Vec<_>>(),
+        vec![(true, false), (false, false), (false, true)]
+    );
+    for chunk in &chunks {
+        assert_eq!(chunk.header.len(), 2);
+        assert_eq!(chunk.align.len(), 2);
+        assert_eq!(chunk.annotations, chunks[0].annotations);
+    }
+    let mut validator = TableChunkValidator::new();
+    for chunk in &chunks {
+        validator
+            .validate(&IrEvent::TableChunk(chunk.clone()))
+            .expect("valid chunk protocol");
+    }
+    validator.finish().expect("table closed");
+    let markdown = String::from_utf8(out).expect("utf8");
+    assert_eq!(markdown.lines().count(), 22, "{markdown:?}");
+    assert!(markdown.contains("| row19 | 19 |"), "{markdown:?}");
 }

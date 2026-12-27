@@ -16,7 +16,7 @@ For focused checks: `cargo test -p <crate>`, `cargo test -p oryamd-cli --test cl
 - MVP scope is txt/csv/html only. The other 10 advertised formats and `DocProfile`/`--explain`/`--preset`/batch are later stages. `oryamd-tabular` is intentionally a stub — leave it that way unless asked.
 
 ## Rules that are not Cargo defaults
-- `unsafe` is forbidden in every crate except one isolated `memmap2` helper in `oryamd-core::source`. Core uses `#![deny(unsafe_code)]` so `#[allow]` can override; the other crates use `#![forbid(unsafe_code)]`. Keep that split.
+- `unsafe` is forbidden in every crate except two isolated, local `#[allow(unsafe_code)]` sites (BF-12): the `memmap2` helper in `oryamd-core::source` and the test-only counting `GlobalAlloc` in `crates/oryamd-cli/tests/large_file.rs` (ignored 6.5 memory test), both with `// SAFETY:` comments. Core uses `#![deny(unsafe_code)]` so `#[allow]` can override; the other crates use `#![forbid(unsafe_code)]`. Keep that split and never add `unsafe` to library paths.
 - Output must be deterministic and LF-only, including on Windows: no timestamps, RNG, OS/absolute paths, and no `HashMap`/`HashSet` for anything affecting output, block/column order or annotation traversal (use `Vec`/`BTreeMap`/`IndexMap`). Same input must produce byte-identical output at any `--threads`.
 - Public API must be documented (`#![warn(missing_docs)]`); docs must build with `-D warnings`.
 - Never buffer the whole document: ~4 MiB read buffers, bounded channels, and the `TABLE_CHUNK_MAX_ROWS` / `TABLE_CHUNK_MAX_BYTES` / `PARAGRAPH_MAX_BYTES` caps from `oryamd-core`.

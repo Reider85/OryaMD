@@ -53,7 +53,7 @@ pub fn resolve_encoding(
 
 /// Decodes a bounded byte sample into a string, stripping a leading BOM.
 pub fn decode_sample(sample: &[u8], encoding: &'static Encoding) -> String {
-    let (text, _) = encoding.decode_without_bom_handling(sample);
+    let (text, _) = encoding.decode_with_bom_removal(sample);
     text.into_owned()
 }
 
@@ -280,6 +280,42 @@ mod tests {
             resolve_encoding(&EncodingChoice::Auto, &[0xFE, 0xFF, 0, b'a']).unwrap(),
             UTF_16BE
         );
+    }
+
+    #[test]
+    fn sample_decoding_strips_boms_for_signatures() {
+        use crate::detect::is_html_signature;
+
+        let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+        utf8.extend_from_slice("<h1>Привет</h1>".as_bytes());
+        assert_eq!(decode_sample(&utf8, UTF_8), "<h1>Привет</h1>");
+        assert_eq!(
+            decode_sample_auto(&utf8).as_deref(),
+            Some("<h1>Привет</h1>")
+        );
+        assert!(is_html_signature(&decode_sample_auto(&utf8).expect("utf8")));
+
+        for (bom, encoding, little_endian) in [
+            ([0xFF, 0xFE], UTF_16LE, true),
+            ([0xFE, 0xFF], UTF_16BE, false),
+        ] {
+            let mut bytes = bom.to_vec();
+            for unit in "<h1>Привет</h1>".encode_utf16() {
+                if little_endian {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&unit.to_be_bytes());
+                }
+            }
+            assert_eq!(decode_sample(&bytes, encoding), "<h1>Привет</h1>");
+            assert_eq!(
+                decode_sample_auto(&bytes).as_deref(),
+                Some("<h1>Привет</h1>")
+            );
+            assert!(is_html_signature(
+                &decode_sample_auto(&bytes).expect("utf16")
+            ));
+        }
     }
 
     #[test]

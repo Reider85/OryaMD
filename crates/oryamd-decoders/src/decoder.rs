@@ -94,38 +94,62 @@ mod tests {
     #[test]
     fn sniff_agrees_with_detect_format() {
         let registry = DecoderRegistry::new();
-        let cases: [(&[u8], Option<&str>, FileFormat); 7] = [
-            (b"plain text", Some("txt"), FileFormat::Txt),
-            (b"plain text", None, FileFormat::Txt),
-            (b"a,b\nc,d\n", Some("txt"), FileFormat::Csv),
+        let cyrillic = "Это пример русского текста в кодировке Windows-1251. \
+                        Он содержит достаточно букв и слов, чтобы определить кодировку \
+                        статистическим методом. Привет мир, как дела?"
+            .repeat(4);
+        let html_source = format!("<p>{cyrillic}</p>");
+        let csv_source = format!("\"{cyrillic}\",x\n\"{cyrillic}\",y\n");
+        let (cp1251_html, _, _) = encoding_rs::WINDOWS_1251.encode(&html_source);
+        let (cp1251_csv, _, _) = encoding_rs::WINDOWS_1251.encode(&csv_source);
+        let mut utf8_bom_html = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom_html.extend_from_slice(b"<html><body>x</body></html>");
+
+        let cases: Vec<(Vec<u8>, Option<&str>, FileFormat)> = vec![
+            (b"plain text".to_vec(), Some("txt"), FileFormat::Txt),
+            (b"plain text".to_vec(), None, FileFormat::Txt),
+            (b"a,b\nc,d\n".to_vec(), Some("txt"), FileFormat::Csv),
             (
-                b"<html><body>x</body></html>",
+                b"<html><body>x</body></html>".to_vec(),
                 Some("txt"),
                 FileFormat::Html,
             ),
             (
-                b"<table><tr><td>x</td></tr></table>",
+                b"<table><tr><td>x</td></tr></table>".to_vec(),
                 Some("csv"),
                 FileFormat::Html,
             ),
-            (b"a,b\nc,d\n", Some("html"), FileFormat::Csv),
-            (b"text", Some("csv"), FileFormat::Csv),
+            (b"a,b\nc,d\n".to_vec(), Some("html"), FileFormat::Csv),
+            (b"text".to_vec(), Some("csv"), FileFormat::Csv),
+            (cp1251_html.into_owned(), Some("txt"), FileFormat::Html),
+            (cp1251_csv.into_owned(), Some("txt"), FileFormat::Csv),
+            (utf8_bom_html, Some("csv"), FileFormat::Html),
+            (Vec::new(), Some("csv"), FileFormat::Csv),
         ];
         for (head, ext, expected) in cases {
             let path = ext.map(|ext| Path::new("input").with_extension(ext));
             let detected =
-                detect_format(registry.as_slice(), path.as_deref(), head).expect("detect");
+                detect_format(registry.as_slice(), path.as_deref(), &head).expect("detect");
             assert_eq!(detected, expected, "head: {:?}, ext: {:?}", head, ext);
-            assert_eq!(classify_head(head, ext).expect("classify"), expected);
+            assert_eq!(classify_head(&head, ext).expect("classify"), expected);
             for decoder in registry.as_slice() {
                 let expected_id = crate::detect::format_id(expected);
                 assert_eq!(
-                    decoder.sniff(head, ext),
+                    decoder.sniff(&head, ext),
                     decoder.id() == expected_id,
                     "decoder {} disagrees for head {:?}",
                     decoder.id(),
                     head
                 );
+            }
+        }
+
+        for (head, ext) in [(b"a\0b".to_vec(), Some("txt")), (Vec::new(), Some("bin"))] {
+            let path = ext.map(|ext| Path::new("input").with_extension(ext));
+            assert!(detect_format(registry.as_slice(), path.as_deref(), &head).is_err());
+            assert!(classify_head(&head, ext).is_err());
+            for decoder in registry.as_slice() {
+                assert!(!decoder.sniff(&head, ext));
             }
         }
     }

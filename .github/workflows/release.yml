@@ -118,6 +118,8 @@ jobs:
         run: cargo build --release --locked -p oryamd-cli --target x86_64-apple-darwin
       - name: Build aarch64 release
         run: cargo build --release --locked -p oryamd-cli --target aarch64-apple-darwin
+      # universal2 is verified with lipo (both architectures) and smoke-tested
+      # on Intel; no native arm64 runner is used.
       - name: Create, smoke test and package universal2 binary
         shell: bash
         run: |
@@ -128,6 +130,9 @@ jobs:
             target/aarch64-apple-darwin/release/oryamd \
             -output target/universal2-apple-darwin/release/oryamd
           lipo -info target/universal2-apple-darwin/release/oryamd
+          archs="$(lipo -archs target/universal2-apple-darwin/release/oryamd)"
+          echo "universal2 architectures: $archs"
+          [[ "$archs" == *x86_64* && "$archs" == *arm64* ]]
           file target/universal2-apple-darwin/release/oryamd
           ./target/universal2-apple-darwin/release/oryamd formats
           cp README.md LICENSE target/universal2-apple-darwin/release/

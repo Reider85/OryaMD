@@ -63,7 +63,7 @@ pub(crate) fn convert_from_path(
     )
 }
 
-fn pipeline_hooks(registry: &Arc<DecoderRegistry>) -> PipelineHooks {
+pub(crate) fn pipeline_hooks(registry: &Arc<DecoderRegistry>) -> PipelineHooks {
     let format_registry = Arc::clone(registry);
     let decoder_registry = Arc::clone(registry);
     PipelineHooks::new(

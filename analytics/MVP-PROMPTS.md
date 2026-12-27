@@ -36,6 +36,13 @@
 2. Следуй публичному контракту §2.3. Не вводи альтернативные типы и функции с теми же обязанностями. Если контракт противоречит задаче — остановись и явно опиши противоречие в ответе, не выбирай молча.
 3. Не оставляй `TODO`, `unimplemented!()`, `todo!()`, `panic!()` в путях обработки входных данных. Заглушки допустимы только для crate `oryamd-tabular` в MVP.
 4. Запрещён `unsafe` (в `oryamd-core`, `oryamd-detect`, `oryamd-decoders`, `oryamd-cli` — `#![forbid(unsafe_code)]`). Единственное исключение — один изолированный вызов `memmap2::Mmap::map` в `oryamd-core::source` с `#[allow(unsafe_code)]` и safety-комментарием; при сомнении используй `BufReader`.
+
+> Уточнение (BF-12): разрешено второе, строго изолированное исключение —
+> тестовый counting `GlobalAlloc` в `crates/oryamd-cli/tests/large_file.rs`
+> (ignored-тест 6.5), с локальным `#[allow(unsafe_code)]` и `// SAFETY:`-комментариями
+> на каждой операции. Исключение действует только на этот integration-тест:
+> `oryamd-core` остаётся на `#![deny(unsafe_code)]`, остальные крейты — на
+> `#![forbid(unsafe_code)]`, в библиотечных путях `unsafe` не появляется.
 5. Не используй `HashMap`/`HashSet` для данных, влияющих на вывод, порядок блоков, колонок или обход аннотаций. Порядок задаётся `Vec`, `BTreeMap` или `IndexMap`.
 6. Любой публичный API документируй (`///`). Крейты должны собираться с `#![warn(missing_docs)]`; CI проверяет `cargo doc --no-deps` с `RUSTDOCFLAGS="-D warnings"`.
 7. Перед сдачей выполняй: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
@@ -277,7 +284,7 @@ pub fn render(input: IrStream, out: &mut dyn std::io::Write) -> Result<RenderSta
 **Требования:**
 1. Корневой `Cargo.toml`: `[workspace]`, `resolver = "2"`, общие `[workspace.dependencies]`, `[workspace.lints.rust]`, `[workspace.lints.clippy]`; единая версия `0.1.0`, edition 2021.
 2. `rust-toolchain.toml`: стабильный канал с `rustfmt` и `clippy`; зафиксируй MSRV в README/`Cargo.toml` (не ниже 1.75).
-3. Каждый crate — библиотека/бинарь с `#![forbid(unsafe_code)]` (кроме точечного разрешения `mmap` в `oryamd-core::source`, см. §2.1).
+3. Каждый crate — библиотека/бинарь с `#![forbid(unsafe_code)]` (кроме точечного разрешения `mmap` в `oryamd-core::source`, см. §2.1; `oryamd-core` использует `#![deny(unsafe_code)]`, чтобы `#[allow(unsafe_code)]` работал). Тестовый counting allocator — единственное исключение вне библиотечных путей, см. уточнение BF-12 в §2.1.
 4. `oryamd-tabular` — компилируемая заглушка с документацией, что JSON/XML-маппер относится к BETA; публичных «мёртвых» API не добавляй.
 5. `oryamd-cli` — минимальный бинарь `oryamd` с `clap`, пока печатающий `--help`; логика появится в 6.1.
 6. Не создавай `oryamd-ffi`, `oryamd-jni`, `oryamd-py`, `oryamd-napi`, `oryamd-ui` и упаковку — это последующие стадии.
@@ -350,6 +357,16 @@ pub fn render(input: IrStream, out: &mut dyn std::io::Write) -> Result<RenderSta
 **Источники:** ADR-0002, ADR-0003; ARCHITECT.md §5.2, §6, §14; BACKLOG E1-4 (reader-часть), E1-7.
 
 **Задание:** реализуй `oryamd-core::source` (mmap/BufReader/Cursor, `read_head`) и общий модуль `oryamd-decoders::encoding` + `detect_format`/`DecoderRegistry`.
+
+> Уточнение (BF-09): сигнатуры HTML/CSV проверяются по ASCII-совместимым байтам
+> без требования валидного UTF-8 (Windows-1251 без BOM определяется по содержимому
+> при неверном расширении); при BOM образец декодируется с снятием BOM. Бинарные
+> входы отклоняются и с BOM, и без него (NUL / >10% C0-контролей в исходных или
+> декодированных байтах, либо >10% U+FFFD после декодирования BOM-образца).
+> Пустой файл не имеет сигнатур и следует расширению: `.txt` или без расширения →
+> `Txt`, `.csv` → `Csv`, `.html`/`.htm` → `Html`, любое другое расширение (включая
+> `.bin`) → `Unsupported`; это сохраняет пустые golden-кейсы CSV/HTML при
+> `Format::Auto`.
 
 **Требования:**
 1. `ByteSource::from_path`: для обычного файла — `memmap2` (если файл не пустой; пустой файл — `Cursor(Vec::new())`), отображение хранится как `Cursor<memmap2::Mmap>`; при ошибке mmap — fallback на `BufReader` с `buffer_bytes`; `from_reader` заворачивает в `BufReader` с `buffer_bytes` (1–8 МиБ) и внутренним `PeekRead`-префиксом; `from_cursor` — `Cursor<Vec<u8>>`.
@@ -720,7 +737,7 @@ pub fn render(input: IrStream, out: &mut dyn std::io::Write) -> Result<RenderSta
    - дополнительно фиксирует throughput (печать, без assert; ориентир ≥ 100 МиБ/с для txt/csv на 1 ядре — справочно).
 4. Тест перекрытия стадий из 3.5 может быть здесь или в core-тестах; тест backpressure — тоже.
 5. Тест НЕ входит в обычный `cargo test` (только `--ignored`); в CI MVP не блокирует PR; документированная команда запуска — в README/PR-шаблоне. Benchmark-гейт (−10 %) — BETA, не реализовывать сейчас.
-6. Тесты: генератор детерминирован (одинаковый размер/содержимое при одном seed); counting allocator корректно считает peak (unit-тест на маленьком примере); отсутствие утечки потоков после конвертации.
+6. Тесты: генератор детерминирован (одинаковый размер/содержимое при одном seed); counting allocator корректно считает peak (unit-тест на синтетическом буфере, включая `alloc`/`realloc`/`dealloc`; все тесты бинаря сериализованы mutex-ом, чтобы фоновая аллокация test-harness не искажала измерения); отсутствие утечки потоков после конвертации (`conversion_joins_all_workers`: `Weak`-токен в `work`-хуке и `thread_local!`-guard с каналом завершения каждого воркера для `threads=1` и `threads=4`; rayon завершает потоки пула асинхронно после `ThreadPool::drop`, поэтому тест ждёт сигналы выхода потоков, а не мгновенного `join`).
 
 **Приёмка:** обычный `cargo test` быстрый и зелёный; `cargo test --release --test large_file -- --ignored --nocapture` проходит на машине разработчика; memory assert ≤ 64 МиБ.
 
@@ -791,7 +808,7 @@ pub fn render(input: IrStream, out: &mut dyn std::io::Write) -> Result<RenderSta
 - [ ] `cargo fmt --all --check` и `cargo clippy --workspace --all-targets -- -D warnings` — без ошибок.
 - [ ] Публичные API документированы; `cargo doc` с `RUSTDOCFLAGS="-D warnings"` проходит.
 - [ ] Покрытие строк для `oryamd-core`, `oryamd-detect`, `oryamd-decoders` > 80 % (`cargo llvm-cov --fail-under-lines 80` или документированный эквивалент); если инструмент недоступен в CI — проверять локально и фиксировать в PR.
-- [ ] `unsafe` отсутствует, кроме одного изолированного mmap-хелпера с safety-комментарием; `#![forbid(unsafe_code)]` включён в остальных crate-ах.
+- [ ] `unsafe` отсутствует, кроме двух изолированных `#[allow(unsafe_code)]` с safety-комментариями: mmap-хелпер в `oryamd-core::source` и тестовый counting `GlobalAlloc` в `crates/oryamd-cli/tests/large_file.rs` (BF-12); `#![forbid(unsafe_code)]` включён в остальных crate-ах.
 - [ ] Нет `todo!()`/`unimplemented!()`/`unwrap()` на входных данных; заглушка только `oryamd-tabular`.
 - [ ] Нет утечек потоков/незавершённых rayon-задач после ошибок (тесты §3.5).
 

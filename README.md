@@ -1,11 +1,11 @@
 # OryaMD
 
-**One Rust engine that turns 13 document formats — xls, docx, doc, xlsx, pdf, txt, odt, csv, rtf, epub, html, xml, json — into clean Markdown: streaming, parallel, with explainable structure detection.**
+**One Rust engine that turns documents into clean GFM Markdown: streaming, parallel, deterministic. The MVP implements txt, csv and html; 13 formats is the longer-term design target.**
 
-[![Rust](https://img.shields.io/badge/rust-2021%20edition-dea584)](analytics/ARCHITECT.md)
+[![Rust](https://img.shields.io/badge/rust-edition%202021%20%7C%20MSRV%201.75-dea584)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Status](https://img.shields.io/badge/status-architecture%20%26%20roadmap%20%7C%20pre--implementation-FFB347)](analytics/ROADMAP.md)
-[![Formats](https://img.shields.io/badge/formats-13%20in%20%2F%20Markdown%20out-blueviolet)](analytics/ARCHITECT.md)
+[![Status](https://img.shields.io/badge/status-MVP%20implementation-FFB347)](analytics/MVP-PROMPTS.md)
+[![Formats](https://img.shields.io/badge/formats-MVP%3A%20txt%20%7C%20csv%20%7C%20html-blueviolet)](analytics/MVP-PROMPTS.md)
 [![Docs](https://img.shields.io/badge/docs-ARCHITECT%20%7C%20ROADMAP%20%7C%20BACKLOG%20%7C%2010%20ADRs-success)](analytics/)
 [![GitHub stars](https://img.shields.io/github/stars/Reider85/OryaMD?style=social)](https://github.com/Reider85/OryaMD/stargazers)
 
@@ -14,11 +14,11 @@
 ## Why you should care
 
 - **Any file size, tiny memory** — nothing is ever loaded whole: mmap + chunked readers + bounded channels with backpressure; a 1 GiB txt/csv converts within ≤ 64 MiB of RAM
-- **Heuristics are not a black box** — native document structure wins when it is sane, broken markup becomes evidence; every decision carries confidence + machine-readable evidence (`oryamd detect --explain`)
-- **JSON/XML become real tables** — arrays of records → GFM tables, nesting → child tables with FK columns, streamed row-chunk by row-chunk
-- **13 formats, one pipeline** — every decoder reduces its format to a single IR; adding a format never touches the analyzer or renderer
-- **Fast by construction** — heuristic escalation cascade (cheap filters first, X-coordinate clustering only for survivors), zero-copy parsing, rayon parallelism, deterministic output
-- **Ship everywhere** — one C-ABI core behind CLI (exe/msi/AppImage/pkg/Docker) and bindings for cargo, Maven/Gradle, pip, npm
+- **Deterministic GFM output** — headings, lists and tables are detected by streaming heuristics (`--detect auto|force|off`); output is byte-identical at any `--threads` and always LF-only
+- **One pipeline, clean boundaries** — txt/csv/html decoders reduce their formats to a single IR consumed by the analyzer and GFM renderer; new decoders do not change the analyzer or renderer
+- **Fast by construction** — bounded channels with backpressure, rayon parallelism and zero-copy mmap where available
+- **Explainable design** — heuristic escalation cascade and machine-readable annotations are part of the architecture; `DocProfile` and `oryamd detect --explain` are planned for ALPHA
+- **Ship everywhere (planned)** — the MVP delivers a CLI; a C-ABI core, bindings (cargo, Maven/Gradle, pip, npm) and OS packages come in later stages
 - **Priorities are quantified** — TRIZ contradiction analysis + two Pareto passes decide what gets built first: 80 % of the value from 20 % of the mechanisms
 
 ## MVP usage
@@ -26,16 +26,19 @@
 ```bash
 oryamd convert report.txt                          # Markdown on stdout
 oryamd convert report.csv -o report.md             # single output file
-oryamd convert a.txt b.html -o ./out/              # <stem>.md per input
+oryamd convert a.txt b.html -o ./out/              # <stem>.md per input (existing directory)
 oryamd convert report.html --selector h1 --threads 1 --detect auto
 oryamd formats
 ```
 
-Supported inputs: `txt`, `csv`, `html`. `--threads` defaults to the available
-parallelism, `--format` and `--detect` default to `auto`. Diagnostics go to
-stderr, Markdown goes to stdout or the output file.
+Supported inputs: `txt`, `csv`, `html` (`--format auto|txt|csv|html`). `--threads`
+defaults to available parallelism; `--detect` defaults to `auto` (`auto|force|off`);
+`--selector` is HTML-only and multiple inputs require `-o` to an existing directory.
+Diagnostics go to stderr via `ORYAMD_LOG`, Markdown goes only to stdout or the
+output file. Exit codes: `0` ok, `1` config/format/unsupported/usage, `2` I/O,
+`3` partial batch failure.
 
-## Planned usage
+## Planned usage (beyond MVP)
 
 ```bash
 oryamd convert report.docx -o report.md
@@ -45,6 +48,28 @@ oryamd detect scan.pdf --explain
 ```
 
 ## Development checks
+
+MSRV is 1.75 (workspace `rust-version`); the toolchain is pinned in
+`rust-toolchain.toml`. The full check set (same as CI):
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```
+
+Golden corpus metrics and coverage (the `cargo test` invocation above already
+fails on golden mismatches, property failures or table completeness `< 0.70`):
+
+```bash
+cargo test -p oryamd-cli --test golden table_completeness_meets_threshold -- --exact --nocapture
+cargo llvm-cov -p oryamd-core -p oryamd-detect -p oryamd-decoders --fail-under-lines 80
+```
+
+Golden files are regenerated locally only with
+`BLESS_GOLDEN=1 cargo test -p oryamd-cli --test golden -- --nocapture`, followed by
+manual review of `git diff corpus/`; blessing is forbidden in CI.
 
 Synthetic throughput benchmarks (txt/csv/html at 1/16/64 MiB) are manual or scheduled:
 
@@ -61,6 +86,16 @@ cargo test --release -p oryamd-cli --test large_file -- --ignored --nocapture
 ORYAMD_LARGE_FILE_BYTES=67108864 cargo test --release -p oryamd-cli --test large_file -- --ignored --nocapture
 ```
 
+## Limitations (MVP)
+
+- Only `txt`, `csv` and `html` are implemented; the other 10 advertised formats
+  (`xls`, `docx`, `doc`, `xlsx`, `pdf`, `odt`, `rtf`, `epub`, `xml`, `json`) are later stages.
+- `DocProfile`, `oryamd detect --explain`, `--explain`, `--preset`, batch conversion
+  (`--recursive`, `--parallel`), JSON/XML table mapping, FFI and OS packages are out of MVP scope;
+  `oryamd-tabular` is intentionally a stub.
+- List line-wrapping/joining is not implemented; HTML selector on void elements ends
+  the selection after the matched element.
+
 ## Release artifacts (MVP)
 
 Pushing a `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml)
@@ -75,10 +110,15 @@ not published:
 | Linux x64 (GNU) | `oryamd-x86_64-unknown-linux-gnu.tar.gz` |
 | macOS universal2 (x86_64 + aarch64) | `oryamd-universal2-apple-darwin.tar.gz` |
 
+macOS is verified on an Intel runner: workspace tests and the smoke test run on
+`x86_64`, while both `x86_64-apple-darwin` and `aarch64-apple-darwin` release
+binaries are built and combined via `lipo`, with `lipo -info`/`lipo -archs`
+checking both architectures. No native arm64 runner is used.
+
 crates.io publishing requires the `CARGO_REGISTRY_TOKEN` repository secret and never
-runs on pull requests. Archive names follow cargo-dist conventions; the workflow is
-hand-written because cargo-dist does not build `universal2-apple-darwin` archives yet
-(axodotdev/cargo-dist#77).
+runs on pull requests (only on `v*` tags matching `oryamd-core`'s version). Archive
+names follow cargo-dist conventions; the workflow is hand-written because cargo-dist
+does not build `universal2-apple-darwin` archives yet (axodotdev/cargo-dist#77).
 
 Local equivalents (nothing is published):
 
@@ -96,8 +136,6 @@ cargo package -p oryamd-core --locked
 
 The workflow runs `cargo publish -p oryamd-core --locked` with `CARGO_REGISTRY_TOKEN`;
 do not run it locally unless intentionally releasing.
-
-> **Design stage.** The architecture spec, roadmap, backlog and ADRs are ready; implementation starts at the MVP milestone — see [ROADMAP](analytics/ROADMAP.md).
 
 ## Learn more
 

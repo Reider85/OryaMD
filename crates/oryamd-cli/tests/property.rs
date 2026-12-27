@@ -6,8 +6,9 @@ use std::sync::Arc;
 use oryamd_core::{
     render, run_pipeline, AnnotationValue, Annotations, Block, BlockKind, ByteSource,
     ConvertOptions, DecodeCfg, DecodeError, DetectCfg, DetectMode, EncodingChoice, FileFormat,
-    Format, IrEvent, OutputTarget, PipelineError, PipelineHooks, SourceKind, Span, Unsupported,
-    ANNOTATION_ORIGINAL_MARKER, ANNOTATION_SOURCE_SYNTAX, PARAGRAPH_MAX_BYTES,
+    Format, IrEvent, OutputTarget, PipelineError, PipelineHooks, SourceKind, Span, TableChunk,
+    TableChunkValidator, Unsupported, ANNOTATION_MERGED_CELLS, ANNOTATION_ORIGINAL_MARKER,
+    ANNOTATION_SOURCE_SYNTAX, PARAGRAPH_MAX_BYTES,
 };
 use oryamd_decoders::{detect_format, format_id, DecoderRegistry};
 use oryamd_detect::analyze;
@@ -15,11 +16,23 @@ use proptest::prelude::*;
 
 const MAX_DOC_BYTES: usize = 16 * 1024;
 const TABLE_DELIMITER_KEY: &str = "table_delimiter";
+const TABLE_OUTER_PIPES_KEY: &str = "table_outer_pipes";
+const ORIGINAL_TABLE_LINES_KEY: &str = "original_table_lines";
 
 #[derive(Clone, Debug)]
 struct Generated {
     bytes: Vec<u8>,
     order: Vec<char>,
+    markers: Vec<ExpectedMarker>,
+}
+
+/// A structural annotation that must be present in the analyzed IR.
+/// An empty `value` requires only the key to exist (e.g. HTML list markers
+/// whose original token is empty while the annotation list length matches).
+#[derive(Clone, Debug)]
+struct ExpectedMarker {
+    key: &'static str,
+    value: &'static str,
 }
 
 fn non_ws(text: &str) -> Vec<char> {
@@ -381,6 +394,7 @@ fn arb_txt_document() -> impl Strategy<Value = Generated> {
         Generated {
             bytes: text.into_bytes(),
             order,
+            markers: Vec::new(),
         }
     })
 }
@@ -440,6 +454,7 @@ fn arb_csv_document() -> impl Strategy<Value = Generated> {
             Generated {
                 bytes: text.into_bytes(),
                 order,
+                markers: Vec::new(),
             }
         })
 }
@@ -451,35 +466,72 @@ fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn arb_html_fragment() -> impl Strategy<Value = (String, Vec<char>)> {
-    (0u8..9, arb_text(18), arb_text(10), arb_text(10)).prop_map(|(kind, text, href, alt)| {
-        let text = if kind == 4 || kind == 6 {
-            nonempty(&text)
-        } else {
-            text
-        };
-        let mut order = non_ws(&text);
-        match kind {
-            4 => order.extend(non_ws(&href)),
-            5 => order = non_ws(&alt),
-            _ => {}
+/// Generates text that always contains the markup-significant characters
+/// (`<`, `>`, `"`, `'`, `&`) so HTML owners of those characters are exercised
+/// in text, `href`, `alt`, tables and `pre`/`code`.
+fn arb_html_owner_text(max_chars: usize) -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop_oneof![
+            6 => prop_oneof![Just('<'), Just('>'), Just('"'), Just('\''), Just('&')],
+            10 => prop::char::range('a', 'z'),
+            6 => prop::char::range('а', 'я'),
+            3 => prop_oneof![Just(' '), Just('\n'), Just('\t'), Just('🎉')],
+        ],
+        0..max_chars,
+    )
+    .prop_map(|mut chars| {
+        for (index, owner) in ['<', '>', '"', '\'', '&'].iter().enumerate() {
+            let position = (index * 3 + 1).min(chars.len());
+            chars.insert(position, *owner);
         }
-        let text = escape_html(&text);
-        let href = escape_html(&href);
-        let alt = escape_html(&alt);
-        let fragment = match kind {
-            0 => format!("<p>{text}</p>"),
-            1 => format!("<h2>{text}</h2>"),
-            2 => format!("<ul><li>{text}</li><li>{text}</li></ul>"),
-            3 => format!("<ol><li>{text}</li></ol>"),
-            4 => format!("<a href=\"{href}\">{text}</a>"),
-            5 => format!("<img src=\"x\" alt=\"{alt}\">"),
-            6 => format!("<table><tr><th>{text}</th><td>{text}</td></tr></table>"),
-            7 => format!("<pre><code>{text}</code></pre>"),
-            _ => format!("<unknown>{text}</unknown>"),
-        };
-        (fragment, order)
+        chars.into_iter().collect()
     })
+}
+
+fn arb_html_fragment() -> impl Strategy<Value = (String, Vec<char>)> {
+    (
+        0u8..12,
+        arb_html_owner_text(18),
+        arb_html_owner_text(10),
+        arb_html_owner_text(10),
+    )
+        .prop_map(|(kind, text, href, alt)| {
+            let text = if matches!(kind, 4 | 6 | 9 | 10 | 11) {
+                nonempty(&text)
+            } else {
+                text
+            };
+            let href = if matches!(kind, 9 | 11) {
+                nonempty(&href)
+            } else {
+                href
+            };
+            let mut order = non_ws(&text);
+            match kind {
+                4 => order.extend(non_ws(&href)),
+                5 => order = non_ws(&alt),
+                9 | 11 => order.extend(non_ws(&href)),
+                _ => {}
+            }
+            let text = escape_html(&text);
+            let href = escape_html(&href);
+            let alt = escape_html(&alt);
+            let fragment = match kind {
+                0 => format!("<p>{text}</p>"),
+                1 => format!("<h2>{text}</h2>"),
+                2 => format!("<ul><li>{text}</li><li>{text}</li></ul>"),
+                3 => format!("<ol><li>{text}</li></ol>"),
+                4 => format!("<a href=\"{href}\">{text}</a>"),
+                5 => format!("<img src=\"x\" alt=\"{alt}\">"),
+                6 => format!("<table><tr><th>{text}</th><td>{text}</td></tr></table>"),
+                7 => format!("<pre><code>{text}</code></pre>"),
+                8 => format!("<unknown>{text}</unknown>"),
+                9 => format!("<table><tr><th>{text}</th></tr><tr><td>{text}<br>{href}</td></tr></table>"),
+                10 => format!("<pre><code class=\"language-rust\">{text}</code></pre>"),
+                _ => format!("<table><tr><th colspan=\"2\">{text}</th></tr><tr><td>{text}</td><td>{href}</td></tr></table>"),
+            };
+            (fragment, order)
+        })
 }
 
 fn arb_html_document() -> impl Strategy<Value = Generated> {
@@ -490,7 +542,11 @@ fn arb_html_document() -> impl Strategy<Value = Generated> {
             bytes.extend_from_slice(fragment.as_bytes());
             order.append(&mut chars);
         }
-        Generated { bytes, order }
+        Generated {
+            bytes,
+            order,
+            markers: Vec::new(),
+        }
     })
 }
 
@@ -523,6 +579,7 @@ fn arb_table_document() -> impl Strategy<Value = Generated> {
             Generated {
                 bytes: lines.join("\n").into_bytes(),
                 order,
+                markers: Vec::new(),
             }
         })
 }
@@ -536,6 +593,349 @@ fn arb_any_document() -> impl Strategy<Value = (Format, Generated)> {
     .prop_filter("document exceeds 16 KiB", |(_, doc)| {
         doc.bytes.len() <= MAX_DOC_BYTES
     })
+}
+
+fn annotation_value_matches(value: &AnnotationValue, expected: &str) -> bool {
+    match value {
+        AnnotationValue::Str(text) => text == expected,
+        AnnotationValue::List(values) => values
+            .iter()
+            .any(|value| annotation_value_matches(value, expected)),
+        AnnotationValue::Bool(flag) => expected == flag.to_string(),
+        _ => false,
+    }
+}
+
+fn annotation_matches(annotations: &Annotations, marker: &ExpectedMarker) -> bool {
+    match annotations.get(marker.key) {
+        None => false,
+        Some(_) if marker.value.is_empty() => true,
+        Some(value) => annotation_value_matches(value, marker.value),
+    }
+}
+
+fn assert_expected_markers(events: &[IrEvent], markers: &[ExpectedMarker]) {
+    let annotations: Vec<&Annotations> = events
+        .iter()
+        .map(|event| match event {
+            IrEvent::Block(block) => &block.annotations,
+            IrEvent::TableChunk(chunk) => &chunk.annotations,
+        })
+        .collect();
+    for marker in markers {
+        assert!(
+            annotations
+                .iter()
+                .any(|map| annotation_matches(map, marker)),
+            "missing annotation {}={:?} in {:?}",
+            marker.key,
+            marker.value,
+            events
+        );
+    }
+}
+
+fn spans_text(spans: &[Span]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        match span {
+            Span::Text(text) | Span::Code(text) => out.push_str(text),
+            Span::Bold(inner) | Span::Italic(inner) => out.push_str(&spans_text(inner)),
+            Span::Link { href, spans } => {
+                out.push_str(&spans_text(spans));
+                out.push_str(href);
+            }
+        }
+    }
+    out
+}
+
+fn table_cell_texts(chunk: &TableChunk) -> Vec<String> {
+    chunk
+        .header
+        .iter()
+        .map(|cell| spans_text(std::slice::from_ref(cell)))
+        .chain(chunk.rows.iter().flat_map(|row| {
+            row.iter()
+                .map(|cell| spans_text(std::slice::from_ref(cell)))
+        }))
+        .collect()
+}
+
+fn assert_valid_table_chunks(events: &[IrEvent]) {
+    let mut validator = TableChunkValidator::new();
+    for event in events {
+        validator.validate(event).expect("valid chunk protocol");
+    }
+    validator.finish().expect("table closed");
+}
+
+fn arb_word() -> impl Strategy<Value = String> {
+    prop::collection::vec(prop::char::range('a', 'z'), 1..5)
+        .prop_map(|chars| chars.into_iter().collect())
+}
+
+fn arb_txt_marker_fragment() -> impl Strategy<Value = (String, Vec<char>, Vec<ExpectedMarker>)> {
+    (0u8..5, arb_word()).prop_map(|(kind, word)| {
+        let chars = non_ws(&word);
+        match kind {
+            0 => (
+                format!("Title{word}\n==="),
+                chars,
+                vec![ExpectedMarker {
+                    key: ANNOTATION_SOURCE_SYNTAX,
+                    value: "===",
+                }],
+            ),
+            1 => (
+                format!("- {word}\n  - {word}\n- {word}"),
+                chars
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(chars.len() * 3)
+                    .collect(),
+                vec![ExpectedMarker {
+                    key: ANNOTATION_ORIGINAL_MARKER,
+                    value: "-",
+                }],
+            ),
+            2 => (
+                format!("- [x] {word}\n- [ ] {word}"),
+                chars
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(chars.len() * 2)
+                    .collect(),
+                vec![
+                    ExpectedMarker {
+                        key: ANNOTATION_ORIGINAL_MARKER,
+                        value: "- [x]",
+                    },
+                    ExpectedMarker {
+                        key: ANNOTATION_ORIGINAL_MARKER,
+                        value: "- [ ]",
+                    },
+                ],
+            ),
+            3 => (
+                format!("1. {word}\n2. {word}"),
+                chars
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(chars.len() * 2)
+                    .collect(),
+                vec![
+                    ExpectedMarker {
+                        key: ANNOTATION_ORIGINAL_MARKER,
+                        value: "1.",
+                    },
+                    ExpectedMarker {
+                        key: ANNOTATION_ORIGINAL_MARKER,
+                        value: "2.",
+                    },
+                ],
+            ),
+            _ => (
+                format!("| a | b |\n| --- | :---: |\n| {word} | {word} |\n| c | d |"),
+                chars
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(chars.len() * 2)
+                    .chain(['a', 'b', 'c', 'd'])
+                    .collect(),
+                vec![
+                    ExpectedMarker {
+                        key: ANNOTATION_SOURCE_SYNTAX,
+                        value: "| --- | :---: |",
+                    },
+                    ExpectedMarker {
+                        key: TABLE_DELIMITER_KEY,
+                        value: "|",
+                    },
+                    ExpectedMarker {
+                        key: TABLE_OUTER_PIPES_KEY,
+                        value: "true",
+                    },
+                ],
+            ),
+        }
+    })
+}
+
+fn arb_html_marker_fragment() -> impl Strategy<Value = (String, Vec<char>, Vec<ExpectedMarker>)> {
+    (0u8..3, arb_word()).prop_map(|(kind, word)| {
+        let chars = non_ws(&word);
+        match kind {
+            0 => (
+                format!("<ul><li>{word}</li><li>{word}</li></ul>"),
+                chars
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(chars.len() * 2)
+                    .collect(),
+                vec![ExpectedMarker {
+                    key: ANNOTATION_ORIGINAL_MARKER,
+                    value: "",
+                }],
+            ),
+            1 => (
+                format!(
+                    "<table><tr><th colspan=\"2\">{word}</th></tr>\
+                     <tr><td>{word}</td><td>{word}</td></tr></table>"
+                ),
+                chars
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(chars.len() * 3)
+                    .collect(),
+                vec![ExpectedMarker {
+                    key: ANNOTATION_MERGED_CELLS,
+                    value: "",
+                }],
+            ),
+            _ => (
+                format!("<pre><code class=\"language-rust\">{word}</code></pre>"),
+                chars,
+                Vec::new(),
+            ),
+        }
+    })
+}
+
+fn arb_annotated_document() -> impl Strategy<Value = (Format, Generated)> {
+    prop_oneof![
+        prop::collection::vec(arb_txt_marker_fragment(), 1..5).prop_map(|fragments| {
+            let mut text = String::new();
+            let mut order = Vec::new();
+            let mut markers = Vec::new();
+            for (fragment, chars, expected) in fragments {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&fragment);
+                order.extend(chars);
+                markers.extend(expected);
+            }
+            (
+                Format::Txt,
+                Generated {
+                    bytes: text.into_bytes(),
+                    order,
+                    markers,
+                },
+            )
+        }),
+        prop::collection::vec(arb_html_marker_fragment(), 1..4).prop_map(|fragments| {
+            let mut bytes = Vec::new();
+            let mut order = Vec::new();
+            let mut markers = Vec::new();
+            for (fragment, chars, expected) in fragments {
+                bytes.extend_from_slice(fragment.as_bytes());
+                order.extend(chars);
+                markers.extend(expected);
+            }
+            (
+                Format::Html,
+                Generated {
+                    bytes,
+                    order,
+                    markers,
+                },
+            )
+        }),
+    ]
+}
+
+fn arb_table_cell_text() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop_oneof![
+            10 => prop::char::range('a', 'z'),
+            6 => prop::char::range('а', 'я'),
+            4 => prop_oneof![
+                Just('<'), Just('>'), Just('"'), Just('\''), Just('&'),
+                Just('*'), Just('_'), Just('#'), Just('\\'),
+            ],
+        ],
+        1..7,
+    )
+    .prop_map(|chars| chars.into_iter().collect())
+}
+
+/// Generates a table with known cell contents and structural markers for
+/// txt/csv/html. Returns the format, bytes, expected cell texts and markers.
+fn arb_marked_table() -> impl Strategy<Value = (Format, Vec<u8>, Vec<String>, Vec<ExpectedMarker>)>
+{
+    (
+        prop_oneof![Just(0u8), Just(1), Just(2)],
+        arb_table_cell_text(),
+        arb_table_cell_text(),
+        arb_table_cell_text(),
+        arb_table_cell_text(),
+    )
+        .prop_map(|(kind, h1, h2, c1, c2)| {
+            let cells = vec![h1.clone(), h2.clone(), c1.clone(), c2.clone()];
+            match kind {
+                0 => (
+                    Format::Txt,
+                    format!("| {h1} | {h2} |\n| --- | --- |\n| {c1} | {c2} |\n| x | y |")
+                        .into_bytes(),
+                    cells.into_iter().chain(["x".into(), "y".into()]).collect(),
+                    vec![
+                        ExpectedMarker {
+                            key: ANNOTATION_SOURCE_SYNTAX,
+                            value: "| --- | --- |",
+                        },
+                        ExpectedMarker {
+                            key: TABLE_DELIMITER_KEY,
+                            value: "|",
+                        },
+                        ExpectedMarker {
+                            key: TABLE_OUTER_PIPES_KEY,
+                            value: "true",
+                        },
+                    ],
+                ),
+                1 => (
+                    Format::Csv,
+                    format!(
+                        "{},{}\n{},{}\n{},{}",
+                        csv_cell(&h1, ','),
+                        csv_cell(&h2, ','),
+                        csv_cell(&c1, ','),
+                        csv_cell(&c2, ','),
+                        csv_cell("x", ','),
+                        csv_cell("y", ','),
+                    )
+                    .into_bytes(),
+                    cells.into_iter().chain(["x".into(), "y".into()]).collect(),
+                    Vec::new(),
+                ),
+                _ => (
+                    Format::Html,
+                    format!(
+                        "<table><tr><th colspan=\"2\">{h1}</th></tr>\
+                         <tr><td>{h2}</td><td>{c1}</td></tr>\
+                         <tr><td>{c2}</td><td>x</td></tr></table>",
+                        h1 = escape_html(&h1),
+                        h2 = escape_html(&h2),
+                        c1 = escape_html(&c1),
+                        c2 = escape_html(&c2),
+                    )
+                    .into_bytes(),
+                    cells.into_iter().chain(["x".into()]).collect(),
+                    vec![ExpectedMarker {
+                        key: ANNOTATION_MERGED_CELLS,
+                        value: "",
+                    }],
+                ),
+            }
+        })
 }
 
 proptest! {
@@ -617,6 +1017,58 @@ proptest! {
         };
         prop_assert!(!table_lines(&single).is_empty());
         prop_assert_eq!(table_lines(&single), table_lines(&parallel));
+    }
+
+    #[test]
+    fn structural_markers_keep_source_annotations((format, doc) in arb_annotated_document()) {
+        let events = analyzed_events(&doc.bytes, format.clone(), DetectMode::Auto, EncodingChoice::Auto);
+        let missing = missing_chars(&counts(&doc.order), &ir_chars(&events));
+        prop_assert!(
+            missing.is_empty(),
+            "missing {missing:?} from {:?}",
+            String::from_utf8_lossy(&doc.bytes)
+        );
+        assert_expected_markers(&events, &doc.markers);
+        let expected = ir_order(&events);
+        let markdown = String::from_utf8(convert(&doc.bytes, format, DetectMode::Auto, 1))
+            .expect("markdown is utf8");
+        prop_assert!(!markdown.contains('\r'));
+        prop_assert!(subsequence(&expected, &non_ws(&markdown)));
+    }
+
+    #[test]
+    fn table_cells_and_annotations_are_preserved((format, bytes, expected_cells, markers)
+        in arb_marked_table())
+    {
+        let events = analyzed_events(&bytes, format, DetectMode::Auto, EncodingChoice::Auto);
+        let chunks: Vec<&TableChunk> = events
+            .iter()
+            .filter_map(|event| match event {
+                IrEvent::TableChunk(chunk) => Some(chunk),
+                IrEvent::Block(_) => None,
+            })
+            .collect();
+        prop_assert!(!chunks.is_empty(), "no table chunk in {:?}", String::from_utf8_lossy(&bytes));
+        assert_valid_table_chunks(&events);
+
+        let flat: String = chunks
+            .iter()
+            .flat_map(|chunk| table_cell_texts(chunk))
+            .collect::<Vec<_>>()
+            .join("");
+        let flat_chars = non_ws(&flat);
+        for cell in &expected_cells {
+            prop_assert!(
+                subsequence(&non_ws(cell), &flat_chars),
+                "cell {cell:?} missing from {:?}",
+                table_cell_texts(chunks[0])
+            );
+        }
+        for chunk in &chunks {
+            prop_assert!(!chunk.annotations.contains_key(ORIGINAL_TABLE_LINES_KEY));
+            prop_assert_eq!(&chunk.annotations, &chunks[0].annotations);
+        }
+        assert_expected_markers(&events, &markers);
     }
 }
 
