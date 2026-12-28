@@ -785,32 +785,37 @@ pub fn render(input: IrStream, out: &mut dyn std::io::Write) -> Result<RenderSta
 
 ## 7. Критерии приёмки MVP
 
+> Статус после BF-14: проверки из `AGENTS.md` и golden-корпус зелёные, полнота таблиц 1.0000
+> (2129/2129 ячеек); 1 ГиБ release-тест: txt 2.0 MiB/s, peak heap 1 МиБ; csv 2.5 MiB/s, peak heap 3 МиБ.
+> Локально недоступен `cargo-llvm-cov`; порог покрытия >80 % проверяется
+> CI-джобом `coverage` (`cargo llvm-cov -p oryamd-core -p oryamd-detect -p oryamd-decoders --fail-under-lines 80`).
+
 ### 7.1 Технические критерии
-- [ ] **Память:** пиковая heap-аллокация при конвертации 1 ГиБ txt/csv ≤ 64 МиБ (тест §6.5), документ не загружается целиком.
-- [ ] **Потеря символов:** 0 по определению §2.5 (property-тест §6.4).
-- [ ] **Полнота таблиц:** ≥ 70 % на txt/csv-корпусе по метрике §6.3.
-- [ ] **Детерминизм:** повторный прогон и `--threads 1` vs `--threads N` побайтово совпадают; LF.
-- [ ] **Стриминг:** первый `IrEvent`/первый вывод появляются до конца чтения; стадии перекрываются; backpressure работает.
-- [ ] **Многопоточность:** `--threads 1` полностью однопоточный; `--threads N` не меняет порядок/вывод.
-- [ ] **Обработка ошибок:** декодеры не паникуют на битых входах; fallback с WARN; коды выхода 0/1/2/3 соответствуют §2.3.
+- [x] **Память:** пиковая heap-аллокация при конвертации 1 ГиБ txt/csv ≤ 64 МиБ (тест §6.5), документ не загружается целиком.
+- [x] **Потеря символов:** 0 по определению §2.5 (property-тест §6.4).
+- [x] **Полнота таблиц:** ≥ 70 % на txt/csv-корпусе по метрике §6.3 (фактически 1.0000).
+- [x] **Детерминизм:** повторный прогон и `--threads 1` vs `--threads N` побайтово совпадают; LF.
+- [x] **Стриминг:** первый `IrEvent`/первый вывод появляются до конца чтения; стадии перекрываются; backpressure работает.
+- [x] **Многопоточность:** `--threads 1` полностью однопоточный; `--threads N` не меняет порядок/вывод.
+- [x] **Обработка ошибок:** декодеры не паникуют на битых входах; fallback с WARN; коды выхода 0/1/2/3 соответствуют §2.3.
 
 ### 7.2 Функциональные критерии
-- [ ] **Форматы:** txt, csv, html конвертируются в GFM без падений; поддержаны заявленные теги/структуры.
-- [ ] **Заголовки:** правила §5.2, confidence/аннотации, конфликты с списками разрешены по §5.1.
-- [ ] **Списки:** маркеры, нумерация, вложенность, checklist; склейка перенесённых строк отсутствует (ALPHA E6-6).
-- [ ] **Таблицы:** детектор tier 0/1 по §5.4; separator не строка данных; `TableChunk` стримится.
-- [ ] **CLI:** `oryamd convert` и `oryamd formats`; флаги `--format/--threads/--detect/--selector/-o`; stdout/stderr разделены.
-- [ ] **Golden-корпус:** ≥ 20 кейсов/формат; golden-тест проходит; регенерация только `BLESS_GOLDEN=1`.
-- [ ] **Property-тесты:** все свойства §6.4 проходят, включая граничные случаи.
-- [ ] **CI:** lint/format/doc + test matrix win/linux(gnu+musl)/macos + corpus metrics job; метрики в PR summary.
+- [x] **Форматы:** txt, csv, html конвертируются в GFM без падений; поддержаны заявленные теги/структуры.
+- [x] **Заголовки:** правила §5.2, confidence/аннотации, конфликты с списками разрешены по §5.1.
+- [x] **Списки:** маркеры, нумерация, вложенность, checklist; склейка перенесённых строк отсутствует (ALPHA E6-6).
+- [x] **Таблицы:** детектор tier 0/1 по §5.4; separator не строка данных; `TableChunk` стримится.
+- [x] **CLI:** `oryamd convert` и `oryamd formats`; флаги `--format/--threads/--detect/--selector/-o`; stdout/stderr разделены.
+- [x] **Golden-корпус:** ≥ 20 кейсов/формат; golden-тест проходит; регенерация только `BLESS_GOLDEN=1`.
+- [x] **Property-тесты:** все свойства §6.4 проходят, включая граничные случаи.
+- [x] **CI:** lint/format/doc + test matrix win/linux(gnu+musl)/macos + corpus metrics job; метрики в PR summary.
 
 ### 7.3 Качество кода
-- [ ] `cargo fmt --all --check` и `cargo clippy --workspace --all-targets -- -D warnings` — без ошибок.
-- [ ] Публичные API документированы; `cargo doc` с `RUSTDOCFLAGS="-D warnings"` проходит.
+- [x] `cargo fmt --all --check` и `cargo clippy --workspace --all-targets -- -D warnings` — без ошибок.
+- [x] Публичные API документированы; `cargo doc` с `RUSTDOCFLAGS="-D warnings"` проходит.
 - [ ] Покрытие строк для `oryamd-core`, `oryamd-detect`, `oryamd-decoders` > 80 % (`cargo llvm-cov --fail-under-lines 80` или документированный эквивалент); если инструмент недоступен в CI — проверять локально и фиксировать в PR.
-- [ ] `unsafe` отсутствует, кроме двух изолированных `#[allow(unsafe_code)]` с safety-комментариями: mmap-хелпер в `oryamd-core::source` и тестовый counting `GlobalAlloc` в `crates/oryamd-cli/tests/large_file.rs` (BF-12); `#![forbid(unsafe_code)]` включён в остальных crate-ах.
-- [ ] Нет `todo!()`/`unimplemented!()`/`unwrap()` на входных данных; заглушка только `oryamd-tabular`.
-- [ ] Нет утечек потоков/незавершённых rayon-задач после ошибок (тесты §3.5).
+- [x] `unsafe` отсутствует, кроме двух изолированных `#[allow(unsafe_code)]` с safety-комментариями: mmap-хелпер в `oryamd-core::source` и тестовый counting `GlobalAlloc` в `crates/oryamd-cli/tests/large_file.rs` (BF-12); `#![forbid(unsafe_code)]` включён в остальных crate-ах.
+- [x] Нет `todo!()`/`unimplemented!()`/`unwrap()` на входных данных; заглушка только `oryamd-tabular`.
+- [x] Нет утечек потоков/незавершённых rayon-задач после ошибок (тесты §3.5).
 
 ---
 
