@@ -98,7 +98,15 @@ ORYAMD_LARGE_FILE_BYTES=67108864 cargo test --release -p oryamd-cli --test large
 
 ## Release artifacts (MVP)
 
-Pushing a `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml)
+Every push to `main` that passes [`ci.yml`](.github/workflows/ci.yml) is released
+automatically as a prerelease tagged `v<version>-dev.<run_number>.<short-sha>`:
+[`auto-release.yml`](.github/workflows/auto-release.yml) creates and pushes the tag,
+then calls [`release.yml`](.github/workflows/release.yml) as a reusable workflow.
+Prereleases attach the archives below to a GitHub Release marked as prerelease; they
+are never marked as the latest release and do not publish to crates.io.
+
+Stable releases are made by pushing a `v*` tag that matches `oryamd-core`'s version
+exactly. That runs [`.github/workflows/release.yml`](.github/workflows/release.yml)
 only after the full [`ci.yml`](.github/workflows/ci.yml) gate (format, clippy, docs,
 tests, corpus, coverage) passes. The workflow attaches three archives to the GitHub
 Release and publishes `oryamd-core` to crates.io — the CLI and experimental crates are
@@ -116,7 +124,8 @@ binaries are built and combined via `lipo`, with `lipo -info`/`lipo -archs`
 checking both architectures. No native arm64 runner is used.
 
 crates.io publishing requires the `CARGO_REGISTRY_TOKEN` repository secret and never
-runs on pull requests (only on `v*` tags matching `oryamd-core`'s version). Archive
+runs on pull requests or automatic prereleases (only on stable `v*` tags matching
+`oryamd-core`'s version). Archive
 names follow cargo-dist conventions; the workflow is hand-written because cargo-dist
 does not build `universal2-apple-darwin` archives yet (axodotdev/cargo-dist#77).
 
