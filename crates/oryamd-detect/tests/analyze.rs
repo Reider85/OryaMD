@@ -35,9 +35,15 @@ fn native(text: &str) -> IrEvent {
 }
 
 fn collected(input: IrStream, mode: DetectMode) -> Vec<IrEvent> {
-    analyze(input, &DetectCfg { mode })
-        .map(|event| event.expect("detector must not fail on valid IR"))
-        .collect()
+    analyze(
+        input,
+        &DetectCfg {
+            mode,
+            ..Default::default()
+        },
+    )
+    .map(|event| event.expect("detector must not fail on valid IR"))
+    .collect()
 }
 
 fn chunk(id: u64, header: &[&str]) -> IrEvent {
@@ -178,6 +184,7 @@ fn off_passthrough_preserves_errors_and_order() {
         Box::new(events.into_iter()),
         &DetectCfg {
             mode: DetectMode::Off,
+            ..Default::default()
         },
     );
     assert_eq!(

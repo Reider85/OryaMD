@@ -3,13 +3,10 @@
 
 use std::io::{self, Read};
 
-use encoding_rs::{
-    CoderResult, Decoder as RsDecoder, Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1251,
-};
-use oryamd_core::{DecodeError, EncodingChoice};
+use encoding_rs::{CoderResult, Decoder as RsDecoder, Encoding};
+use oryamd_core::EncodingChoice;
 
-/// Maximum number of bytes used as a statistical encoding-detection sample.
-pub const ENCODING_SAMPLE_MAX_BYTES: usize = 64 * 1024;
+pub use oryamd_core::encoding::{bom_encoding, resolve_encoding, ENCODING_SAMPLE_MAX_BYTES};
 
 const IO_CHUNK_BYTES: usize = 8 * 1024;
 const OUTPUT_CHUNK_BYTES: usize = 32 * 1024;
@@ -19,36 +16,6 @@ const OUTPUT_CHUNK_BYTES: usize = 32 * 1024;
 pub struct EncodingWarning {
     /// Number of input chunks in which at least one byte was replaced.
     pub replacement_chunks: usize,
-}
-
-/// Resolves an [`EncodingChoice`] against an input sample.
-///
-/// A BOM wins over statistical detection. Unknown encodings are reported as
-/// [`DecodeError::Format`] instead of being silently replaced.
-pub fn resolve_encoding(
-    choice: &EncodingChoice,
-    sample: &[u8],
-) -> Result<&'static Encoding, DecodeError> {
-    let encoding = match choice {
-        EncodingChoice::Auto => match bom_encoding(sample) {
-            Some(encoding) => encoding,
-            None => {
-                let mut detector = chardetng::EncodingDetector::new();
-                detector.feed(sample, false);
-                detector.guess(None, true)
-            }
-        },
-        EncodingChoice::Utf8 => UTF_8,
-        EncodingChoice::Utf16Le => UTF_16LE,
-        EncodingChoice::Utf16Be => UTF_16BE,
-        EncodingChoice::Windows1251 => WINDOWS_1251,
-    };
-    if encoding == encoding_rs::REPLACEMENT || encoding == encoding_rs::X_USER_DEFINED {
-        return Err(DecodeError::Format(oryamd_core::FormatError::Invalid(
-            format!("unsupported encoding: {}", encoding.name()),
-        )));
-    }
-    Ok(encoding)
 }
 
 /// Decodes a bounded byte sample into a string, stripping a leading BOM.
@@ -221,23 +188,13 @@ where
     })
 }
 
-/// Returns the encoding declared by a leading BOM, if one is present.
-pub fn bom_encoding(sample: &[u8]) -> Option<&'static Encoding> {
-    if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        Some(UTF_8)
-    } else if sample.starts_with(&[0xFF, 0xFE]) {
-        Some(UTF_16LE)
-    } else if sample.starts_with(&[0xFE, 0xFF]) {
-        Some(UTF_16BE)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
+
+    use encoding_rs::{UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1251};
+    use oryamd_core::EncodingChoice;
 
     use super::*;
 

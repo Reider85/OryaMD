@@ -9,14 +9,17 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod encoding;
 pub mod error;
 pub mod ir;
 pub mod options;
 pub mod pipeline;
+pub mod profile;
 pub mod recovery;
 pub mod render;
 pub mod source;
 
+pub use encoding::{bom_encoding, resolve_encoding, Encoding, ENCODING_SAMPLE_MAX_BYTES};
 pub use error::{
     ConfigError, DecodeError, FormatError, IoError, PipelineError, RenderError, Unsupported,
 };
@@ -30,6 +33,12 @@ pub use options::{
     OutputTarget,
 };
 pub use pipeline::{run_pipeline, PipelineHooks, PipelineStats};
+pub use profile::{
+    Delimiter, DelimiterRhythm, DocProfile, DocProfileBuilder, IndentProfile, IndentUnit, Marker,
+    MarkerSet, SizeHistogram, WidthProfile, WordBox, XCluster, CLUSTER_TOLERANCE, DELIMITER_COUNT,
+    MARKER_COUNT, MAX_DELIMITER_BUCKETS, MAX_FONT_BUCKETS, MAX_INDENT_DEPTH, MAX_WIDTH_BUCKETS,
+    MAX_X_CLUSTERS, PROFILE_LINE_CAP_BYTES, PROFILE_MAX_SIZE_BYTES, PROFILE_VERSION,
+};
 pub use recovery::{bounded_fragment, recover_corrupt_block};
 pub use render::{render, RenderStats, Renderer};
 pub use source::{ByteSource, PeekRead};

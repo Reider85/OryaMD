@@ -753,7 +753,9 @@ dependencies = [
 name = "oryamd-core"
 version = "0.1.0"
 dependencies = [
+ "chardetng",
  "crossbeam-channel",
+ "encoding_rs",
  "memchr",
  "memmap2",
  "proptest",
@@ -767,7 +769,6 @@ dependencies = [
 name = "oryamd-decoders"
 version = "0.1.0"
 dependencies = [
- "chardetng",
  "csv",
  "encoding_rs",
  "html5ever",

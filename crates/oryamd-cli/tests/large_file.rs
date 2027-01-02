@@ -17,8 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use oryamd_core::profile::DocProfile;
 use oryamd_core::{
-    run_pipeline, ByteSource, ConvertOptions, DecodeCfg, DetectCfg, DetectMode, Format,
+    run_pipeline, ByteSource, ConvertOptions, DecodeCfg, DetectCfg, DetectMode, FileFormat, Format,
     OutputTarget, BUFFER_DEFAULT_BYTES,
 };
 use oryamd_decoders::DecoderRegistry;
@@ -336,6 +337,52 @@ fn large_files_convert_with_bounded_heap() {
         let secs = elapsed.as_secs_f64();
         println!(
             "{name}: {mib:.0} MiB in {secs:.2}s -> {:.1} MiB/s, peak heap delta {} MiB",
+            mib / secs,
+            peak / (1024 * 1024)
+        );
+    }
+}
+
+#[test]
+#[ignore = "full 1 GiB synthetic profile memory test"]
+fn profile_scan_of_large_files_uses_bounded_heap() {
+    let _guard = measurement_guard();
+    let bytes = configured_bytes();
+    let limit = 64 * 1024 * 1024;
+    let cases = [
+        ("txt", Format::Txt, common::TXT_PATTERN),
+        ("csv", Format::Csv, common::CSV_PATTERN),
+    ];
+
+    for (name, format, pattern) in cases {
+        let mut input = NamedTempFile::new().expect("temporary input");
+        common::generate(&mut input, pattern, bytes).expect("generate input");
+
+        ALLOCATOR.reset();
+        let started = Instant::now();
+        let mut source = ByteSource::from_path(input.path(), BUFFER_DEFAULT_BYTES).expect("source");
+        let file_format = match format {
+            Format::Txt => FileFormat::Txt,
+            Format::Csv => FileFormat::Csv,
+            _ => unreachable!("large-file cases are txt and csv"),
+        };
+        let profile = DocProfile::scan(&mut source, file_format, &DecodeCfg::default())
+            .expect("profile scan");
+        let elapsed = started.elapsed();
+        let peak = ALLOCATOR.peak_delta();
+
+        assert!(
+            peak <= limit,
+            "{name}: profile peak heap delta {peak} bytes exceeds {limit} bytes"
+        );
+        assert!(profile.complete, "{name}: profile must be complete");
+        assert_eq!(profile.bytes, bytes, "{name}: byte count mismatch");
+        assert!(profile.lines > 0, "{name}: profile saw no lines");
+
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        let secs = elapsed.as_secs_f64();
+        println!(
+            "{name}: profile {mib:.0} MiB in {secs:.2}s -> {:.1} MiB/s, peak heap delta {} MiB",
             mib / secs,
             peak / (1024 * 1024)
         );

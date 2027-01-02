@@ -113,7 +113,10 @@ fn convert_ex(
         encoding,
         ..DecodeCfg::default()
     };
-    let detect_cfg = DetectCfg { mode: detect };
+    let detect_cfg = DetectCfg {
+        mode: detect,
+        ..DetectCfg::default()
+    };
     let source = ByteSource::from_cursor(bytes.to_vec());
     let registry = Arc::new(DecoderRegistry::new());
     let mut out = Vec::new();
@@ -172,7 +175,10 @@ fn analyzed_events(
     let events = decoded_events(bytes, format, encoding);
     analyze(
         Box::new(events.into_iter().map(Ok)),
-        &DetectCfg { mode: detect },
+        &DetectCfg {
+            mode: detect,
+            ..DetectCfg::default()
+        },
     )
     .collect::<Result<Vec<_>, _>>()
     .expect("analyzed events are valid")

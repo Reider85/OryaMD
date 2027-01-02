@@ -397,6 +397,7 @@ fn convert_one(
     };
     let detect_cfg = DetectCfg {
         mode: options.detect,
+        ..DetectCfg::default()
     };
     let format_registry = Arc::clone(registry);
     let decoder_registry = Arc::clone(registry);

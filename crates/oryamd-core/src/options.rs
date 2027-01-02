@@ -1,8 +1,10 @@
 //! Conversion options and configuration types.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::error::ConfigError;
+use crate::profile::DocProfile;
 use crate::{TABLE_CHUNK_MAX_BYTES, TABLE_CHUNK_MAX_ROWS};
 
 /// Requested input format.
@@ -148,16 +150,22 @@ impl Default for DecodeCfg {
 }
 
 /// Per-detector configuration.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DetectCfg {
     /// Heuristic mode.
     pub mode: DetectMode,
+    /// Optional constant-size document profile shared with the detector.
+    ///
+    /// Passed by [`Arc`] so no large structures are cloned; `None` means the
+    /// detector must rely on local window statistics (online/partial profile).
+    pub profile: Option<Arc<DocProfile>>,
 }
 
 impl Default for DetectCfg {
     fn default() -> Self {
         Self {
             mode: DetectMode::Auto,
+            profile: None,
         }
     }
 }

@@ -39,7 +39,7 @@ pub use coordinator::Analyzer;
 /// the original markup in annotations. The result is deterministic and does
 /// not depend on the pipeline thread count.
 pub fn analyze(input: IrStream, cfg: &DetectCfg) -> IrStream {
-    Box::new(Analyzer::new(input, *cfg))
+    Box::new(Analyzer::new(input, cfg.clone()))
 }
 
 #[cfg(test)]

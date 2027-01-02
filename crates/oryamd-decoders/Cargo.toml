@@ -10,7 +10,6 @@ repository.workspace = true
 [dependencies]
 oryamd-core.workspace = true
 encoding_rs.workspace = true
-chardetng.workspace = true
 csv.workspace = true
 html5ever.workspace = true
 memchr.workspace = true
