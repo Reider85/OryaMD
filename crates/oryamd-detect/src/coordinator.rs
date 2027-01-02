@@ -12,13 +12,16 @@
 use std::collections::VecDeque;
 
 use oryamd_core::{
-    Block, BlockKind, DecodeError, DetectCfg, DetectMode, IrEvent, IrStream, SourceKind,
-    TABLE_CHUNK_MAX_BYTES, TABLE_CHUNK_MAX_ROWS,
+    AnnotationValue, Block, BlockKind, DecodeError, DetectCfg, DetectMode, IrEvent, IrStream,
+    SourceKind, TABLE_CHUNK_MAX_BYTES, TABLE_CHUNK_MAX_ROWS,
 };
 
+use crate::cascade::{Cascade, CascadeCounters};
 use crate::heading;
 use crate::list;
-use crate::rules::{Detection, WINDOW_MAX_BYTES, WINDOW_MAX_LINES};
+use crate::rules::{
+    with_evidence, Detection, HEADING_MIN_CONFIDENCE, WINDOW_MAX_BYTES, WINDOW_MAX_LINES,
+};
 use crate::table;
 use crate::window;
 
@@ -33,7 +36,7 @@ const CARRY_LINES: usize = 2;
 /// Lazy iterator returned by [`crate::analyze`].
 pub struct Analyzer {
     input: IrStream,
-    cfg: DetectCfg,
+    cascade: Cascade,
     ready: VecDeque<IrEvent>,
     next_table_id: u64,
     cursor: Option<window::Cursor>,
@@ -42,10 +45,14 @@ pub struct Analyzer {
 }
 
 impl Analyzer {
-    pub(crate) fn new(input: IrStream, cfg: DetectCfg) -> Self {
+    pub(crate) fn new(
+        input: IrStream,
+        cfg: DetectCfg,
+        counters: std::sync::Arc<CascadeCounters>,
+    ) -> Self {
         Self {
             input,
-            cfg,
+            cascade: Cascade::new(cfg, counters),
             ready: VecDeque::new(),
             next_table_id: 0,
             cursor: None,
@@ -55,7 +62,7 @@ impl Analyzer {
     }
 
     fn eligible(&self, block: &Block) -> bool {
-        match self.cfg.mode {
+        match self.cascade.cfg().mode {
             DetectMode::Off => false,
             DetectMode::Auto => block.source == SourceKind::Raw,
             DetectMode::Force => matches!(block.source, SourceKind::Raw | SourceKind::Native),
@@ -110,11 +117,15 @@ impl Analyzer {
         // paragraph. At most WINDOW_MAX_LINES attempts are made.
         for start in 0..view.len() {
             let slice = &view[start..];
+            if !self.cascade.tier0_line(&slice[0]) {
+                continue;
+            }
             if let Some((mut session, consumed)) = table::Session::start(
                 slice,
                 TABLE_CHUNK_MAX_ROWS,
                 TABLE_CHUNK_MAX_BYTES,
                 &mut self.next_table_id,
+                &self.cascade,
             ) {
                 self.emit_paragraph_prefix(start, true);
                 self.ready.extend(session.take_ready());
@@ -139,8 +150,17 @@ impl Analyzer {
             } else {
                 heading::detect_in_window(slice)
             };
-            if let Some(Detection { events, consumed }) = candidate {
+            if let Some(Detection {
+                mut events,
+                consumed,
+            }) = candidate
+            {
                 self.emit_paragraph_prefix(start, true);
+                for event in &mut events {
+                    if let IrEvent::Block(block) = event {
+                        self.decorate_block(block, HEADING_MIN_CONFIDENCE);
+                    }
+                }
                 self.ready.extend(events);
                 if let Some(cursor) = self.cursor.as_mut() {
                     cursor.advance_lines(consumed);
@@ -253,7 +273,26 @@ impl Analyzer {
 
     fn finish_list(&mut self) {
         if let Some(session) = self.list.take() {
-            self.ready.push_back(session.finish());
+            let mut event = session.finish();
+            if let IrEvent::Block(ref mut block) = event {
+                self.decorate_block(block, 0.80);
+            }
+            self.ready.push_back(event);
+        }
+    }
+
+    fn decorate_block(&mut self, block: &mut Block, min_confidence: f64) {
+        let rule = match block.annotations.get(oryamd_core::ANNOTATION_RULE) {
+            Some(AnnotationValue::Str(rule)) => rule.clone(),
+            _ => crate::rules::RULE_LIST_BULLET.to_owned(),
+        };
+        let evidence = self.cascade.tier1_misc_evidence(&rule, min_confidence);
+        if let Some(AnnotationValue::Float(confidence)) = block
+            .annotations
+            .get(oryamd_core::ANNOTATION_CONFIDENCE)
+            .cloned()
+        {
+            with_evidence(&mut block.annotations, confidence, &evidence);
         }
     }
 }

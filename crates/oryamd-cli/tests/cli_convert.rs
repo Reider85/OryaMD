@@ -576,3 +576,101 @@ fn failed_conversion_preserves_existing_output_and_leaves_no_temp() {
         "temporary files were left behind"
     );
 }
+
+#[test]
+fn table_sensitivity_controls_cli_acceptance_and_rejects_invalid_values() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("three_rows.txt");
+    std::fs::write(&input, b"Name|Age|City\nAlice|30|NY\nBob|25|LA\n").expect("write input");
+
+    let low = binary()
+        .args([
+            "convert",
+            input.to_str().unwrap(),
+            "--table-sensitivity",
+            "low",
+        ])
+        .assert()
+        .success();
+    let normal = binary()
+        .args([
+            "convert",
+            input.to_str().unwrap(),
+            "--table-sensitivity",
+            "normal",
+        ])
+        .assert()
+        .success();
+    let high = binary()
+        .args([
+            "convert",
+            input.to_str().unwrap(),
+            "--table-sensitivity",
+            "high",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !String::from_utf8_lossy(&low.get_output().stdout).contains("| Name | Age | City |"),
+        "low sensitivity must reject the disputed table"
+    );
+    assert_eq!(normal.get_output().stdout, high.get_output().stdout);
+    assert!(
+        String::from_utf8_lossy(&normal.get_output().stdout).contains("| Name | Age | City |"),
+        "normal/high sensitivity must accept the disputed table"
+    );
+
+    binary()
+        .args([
+            "convert",
+            input.to_str().unwrap(),
+            "--table-sensitivity",
+            "extreme",
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("table-sensitivity"));
+}
+
+#[test]
+fn high_sensitivity_accepts_short_delimiter_runs() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = dir.path().join("two_rows.txt");
+    std::fs::write(&input, b"Name|Age|City\nAlice|30|NY\n").expect("write input");
+
+    let normal = binary()
+        .args(["convert", input.to_str().unwrap()])
+        .assert()
+        .success();
+    let high = binary()
+        .args([
+            "convert",
+            input.to_str().unwrap(),
+            "--table-sensitivity",
+            "high",
+        ])
+        .assert()
+        .success();
+    assert!(!String::from_utf8_lossy(&normal.get_output().stdout).contains("| Name |"));
+    assert!(String::from_utf8_lossy(&high.get_output().stdout).contains("| Name | Age | City |"));
+}
+
+#[test]
+fn profile_backed_cli_conversion_matches_corpus_golden_and_is_thread_deterministic() {
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("corpus")
+        .join("txt")
+        .join("txt_09_table_pipe_separator.txt");
+    let golden = corpus.with_extension("golden.md");
+    let expected = std::fs::read(&golden).expect("read golden");
+    for threads in ["1", "4"] {
+        let output = binary()
+            .args(["convert", corpus.to_str().unwrap(), "--threads", threads])
+            .assert()
+            .success();
+        assert_eq!(output.get_output().stdout, expected, "threads={threads}");
+    }
+}

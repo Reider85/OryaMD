@@ -36,8 +36,9 @@
 //! carry identical metadata, `header`, `align` and annotations are frozen from
 //! the confirmation window rather than accumulated over the whole table.
 //!
-//! Scope is tier 0/1 only: no X-coordinate clustering, no repair of ragged
-//! grids and no `DocProfile`; all evidence is local to the current line window.
+//! Scope is tier 0/1: the caller's [`Cascade`] supplies sensitivity thresholds,
+//! [`DocProfile`]-aware confidence and versioned evidence. X-coordinate
+//! clustering and ragged-grid repair belong to tier 2.
 
 use std::collections::VecDeque;
 
@@ -48,11 +49,12 @@ use oryamd_core::{
     ANNOTATION_HAS_HEADER, ANNOTATION_SOURCE_SYNTAX, MAX_COLUMNS,
 };
 
+use crate::cascade::Cascade;
 #[cfg(test)]
 use crate::rules::{detection, Detection};
 use crate::rules::{
-    with_detection, RULE_TABLE_CONSISTENT, RULE_TABLE_SEPARATOR, TABLE_CONFIDENCE,
-    TABLE_CONFIDENCE_MAX, TABLE_MIN_CONFIDENCE, TABLE_ROW_BONUS, TABLE_SEPARATOR_BONUS,
+    with_evidence, RULE_TABLE_CONSISTENT, RULE_TABLE_SEPARATOR, TABLE_CONFIDENCE,
+    TABLE_CONFIDENCE_MAX, TABLE_ROW_BONUS, TABLE_SEPARATOR_BONUS,
 };
 
 const DELIMITERS: &[u8] = b"|\t;";
@@ -285,8 +287,12 @@ impl Session {
         chunk_rows: usize,
         chunk_bytes: usize,
         table_id: &mut u64,
+        cascade: &Cascade,
     ) -> Option<(Self, usize)> {
         let first = lines.first()?;
+        if !cascade.tier0_table(first) {
+            return None;
+        }
         let delimiter = delimiter_for(first)?;
         let mut parsed: Vec<ParsedRow<'_>> = Vec::with_capacity(lines.len());
         parsed.push(parse_row(first, delimiter));
@@ -301,10 +307,13 @@ impl Session {
             }
             parsed.push(row);
         }
-        if parsed.len() < 3 {
+        if parsed.len() < cascade.thresholds().min_rows.max(2) {
             return None;
         }
-        let metadata = start_metadata(&parsed, delimiter, width)?;
+        let (metadata, confidence) = start_metadata(&parsed, delimiter, width, cascade)?;
+        if confidence >= cascade.thresholds().accept {
+            cascade.early_exit();
+        }
         let id = *table_id;
         *table_id = table_id.saturating_add(1);
         let mut session = Self {
@@ -388,7 +397,14 @@ pub(crate) fn detect(
     chunk_bytes: usize,
     table_id: &mut u64,
 ) -> Option<Detection> {
-    let (session, consumed) = Session::start(lines, chunk_rows, chunk_bytes, table_id)?;
+    use std::sync::Arc;
+
+    use oryamd_core::DetectCfg;
+
+    use crate::cascade::CascadeCounters;
+
+    let cascade = Cascade::new(DetectCfg::default(), Arc::new(CascadeCounters::default()));
+    let (session, consumed) = Session::start(lines, chunk_rows, chunk_bytes, table_id, &cascade)?;
     Some(detection(session.finish(), consumed))
 }
 
@@ -399,7 +415,12 @@ struct StartMetadata {
     data: Vec<Vec<String>>,
 }
 
-fn start_metadata(run: &[ParsedRow<'_>], delimiter: u8, width: usize) -> Option<StartMetadata> {
+fn start_metadata(
+    run: &[ParsedRow<'_>],
+    delimiter: u8,
+    width: usize,
+    cascade: &Cascade,
+) -> Option<(StartMetadata, f64)> {
     let separator: Option<usize> = if run.len() >= 2
         && separator_aligns(&run[1].cells).is_some_and(|aligns| aligns.len() == width)
     {
@@ -438,7 +459,7 @@ fn start_metadata(run: &[ParsedRow<'_>], delimiter: u8, width: usize) -> Option<
         .map(|cells| fit_cells(&cells, width))
         .unwrap_or_default();
     let extra_rows = data.len().saturating_sub(1).min(20) as f64;
-    let confidence = (TABLE_CONFIDENCE
+    let base_confidence = (TABLE_CONFIDENCE
         + if separator.is_some() {
             TABLE_SEPARATOR_BONUS
         } else {
@@ -446,20 +467,19 @@ fn start_metadata(run: &[ParsedRow<'_>], delimiter: u8, width: usize) -> Option<
         }
         + TABLE_ROW_BONUS * extra_rows)
         .min(TABLE_CONFIDENCE_MAX);
-    if confidence < TABLE_MIN_CONFIDENCE {
+    let rule = if separator.is_some() {
+        RULE_TABLE_SEPARATOR
+    } else {
+        RULE_TABLE_CONSISTENT
+    };
+    let (confidence, evidence) =
+        cascade.tier1_table_evidence(delimiter, base_confidence, rule, width, run.len());
+    if confidence < cascade.thresholds().accept {
         return None;
     }
 
     let mut annotations = Annotations::new();
-    with_detection(
-        &mut annotations,
-        confidence,
-        if separator.is_some() {
-            RULE_TABLE_SEPARATOR
-        } else {
-            RULE_TABLE_CONSISTENT
-        },
-    );
+    with_evidence(&mut annotations, confidence, &evidence);
     if let Some(syntax) = syntax {
         annotations.insert(
             ANNOTATION_SOURCE_SYNTAX.to_owned(),
@@ -490,12 +510,15 @@ fn start_metadata(run: &[ParsedRow<'_>], delimiter: u8, width: usize) -> Option<
         ANNOTATION_TABLE_LINES.to_owned(),
         AnnotationValue::Int(run.len() as i64),
     );
-    Some(StartMetadata {
-        header: header_spans,
-        align,
-        annotations,
-        data,
-    })
+    Some((
+        StartMetadata {
+            header: header_spans,
+            align,
+            annotations,
+            data,
+        },
+        confidence,
+    ))
 }
 
 fn spans_bytes(spans: &[Span]) -> usize {
@@ -907,8 +930,10 @@ mod tests {
                 .iter()
                 .map(|(key, value)| key.len() + format!("{value:?}").len())
                 .sum();
+            // Fixed-size compact metadata + versioned evidence (independent of
+            // the number of source lines in the table).
             assert!(
-                annotation_bytes < 200,
+                annotation_bytes < 640,
                 "annotations grew with table: {annotation_bytes}"
             );
         }
@@ -921,8 +946,14 @@ mod tests {
         for index in 3..22 {
             lines.push(format!("r{index}|{index}|u"));
         }
+        use crate::cascade::{Cascade, CascadeCounters};
+        use oryamd_core::DetectCfg;
+        use std::sync::Arc;
+
         let mut id = 0;
-        let (mut session, consumed) = Session::start(&lines[..3], 2, 1024 * 1024, &mut id).unwrap();
+        let cascade = Cascade::new(DetectCfg::default(), Arc::new(CascadeCounters::default()));
+        let (mut session, consumed) =
+            Session::start(&lines[..3], 2, 1024 * 1024, &mut id, &cascade).unwrap();
         assert_eq!(consumed, 3);
         let mut events = session.take_ready();
         for line in &lines[3..] {
@@ -962,7 +993,10 @@ mod tests {
 
     #[test]
     fn confidence_clears_documented_threshold() {
-        assert_eq!(TABLE_MIN_CONFIDENCE, 0.70);
+        assert_eq!(
+            crate::rules::thresholds_for(oryamd_core::TableSensitivity::Normal).accept,
+            0.72
+        );
         for input in [
             lines(&["Name|Age|City", "---|---|---", "Alice|30|NY", "Bob|25|LA"]),
             lines(&["1|2|3", "4|5|6", "7|8|9"]),
@@ -974,7 +1008,12 @@ mod tests {
                     Some(AnnotationValue::Float(value)) => *value,
                     other => panic!("missing confidence: {other:?}"),
                 };
-                assert!(confidence >= TABLE_MIN_CONFIDENCE, "{confidence}");
+                assert!(
+                    confidence
+                        >= crate::rules::thresholds_for(oryamd_core::TableSensitivity::Normal)
+                            .accept,
+                    "{confidence}"
+                );
                 assert!(confidence <= TABLE_CONFIDENCE_MAX, "{confidence}");
             }
         }

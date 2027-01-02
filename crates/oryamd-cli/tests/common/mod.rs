@@ -47,6 +47,7 @@ pub(crate) fn convert_from_path(
         detect: DetectMode::Auto,
         html_selector: None,
         output: OutputTarget::Stdout,
+        ..Default::default()
     };
     let source = ByteSource::from_path(input, BUFFER_DEFAULT_BYTES)?;
     let decode_cfg = DecodeCfg::default();

@@ -13,8 +13,9 @@ use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
 use oryamd_core::{
     run_pipeline, ByteSource, ConfigError, ConvertOptions, DecodeCfg, DecodeError, DetectCfg,
-    DetectMode, Format, IoError, OutputTarget, PipelineError, PipelineHooks, RenderError,
-    Unsupported, BUFFER_DEFAULT_BYTES,
+    DetectMode, DocProfile, FileFormat, Format, IoError, OutputTarget, PipelineError,
+    PipelineHooks, RenderError, TableSensitivity, Unsupported, BUFFER_DEFAULT_BYTES,
+    HEAD_SNIFF_BYTES,
 };
 use oryamd_decoders::{format_id, DecoderRegistry};
 use tracing_subscriber::EnvFilter;
@@ -55,6 +56,23 @@ impl From<CliDetectMode> for DetectMode {
     }
 }
 
+#[derive(Clone, Debug, ValueEnum)]
+enum CliTableSensitivity {
+    Low,
+    Normal,
+    High,
+}
+
+impl From<CliTableSensitivity> for TableSensitivity {
+    fn from(value: CliTableSensitivity) -> Self {
+        match value {
+            CliTableSensitivity::Low => TableSensitivity::Low,
+            CliTableSensitivity::Normal => TableSensitivity::Normal,
+            CliTableSensitivity::High => TableSensitivity::High,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "oryamd", version, about = "Convert documents to Markdown")]
 struct Args {
@@ -87,6 +105,8 @@ enum Command {
         format: CliFormat,
         #[arg(long, value_enum, default_value = "auto")]
         detect: CliDetectMode,
+        #[arg(long, value_enum, default_value = "normal")]
+        table_sensitivity: CliTableSensitivity,
         #[arg(long)]
         selector: Option<String>,
         #[arg(long, short)]
@@ -372,6 +392,7 @@ fn convert_one(
     target: Option<&Path>,
     format: Format,
     detect: DetectMode,
+    table_sensitivity: TableSensitivity,
     selector: Option<String>,
     threads: usize,
     registry: &Arc<DecoderRegistry>,
@@ -380,6 +401,7 @@ fn convert_one(
         format,
         threads,
         detect,
+        table_sensitivity,
         html_selector: selector,
         output: match target {
             Some(path) => OutputTarget::File(path.to_path_buf()),
@@ -390,14 +412,30 @@ fn convert_one(
 
     tracing::info!(input = %input.display(), "conversion started");
 
-    let source = ByteSource::from_path(input, BUFFER_DEFAULT_BYTES)?;
+    let mut source = ByteSource::from_path(input, BUFFER_DEFAULT_BYTES)?;
     let decode_cfg = DecodeCfg {
         html_selector: options.html_selector.clone(),
         ..DecodeCfg::default()
     };
+    let resolved_format = match options.format {
+        Format::Auto => {
+            let head = source.read_head(HEAD_SNIFF_BYTES)?;
+            oryamd_decoders::detect_format(registry.as_slice(), Some(input), &head)?
+        }
+        Format::Txt => FileFormat::Txt,
+        Format::Csv => FileFormat::Csv,
+        Format::Html => FileFormat::Html,
+    };
+    let profile = DocProfile::scan(&mut source, resolved_format, &decode_cfg)?;
+    tracing::debug!(
+        format = ?resolved_format,
+        complete = profile.complete,
+        "document profile scanned"
+    );
     let detect_cfg = DetectCfg {
         mode: options.detect,
-        ..DetectCfg::default()
+        profile: Some(Arc::new(profile)),
+        table_sensitivity: options.table_sensitivity,
     };
     let format_registry = Arc::clone(registry);
     let decoder_registry = Arc::clone(registry);
@@ -468,6 +506,7 @@ fn run_command(args: Args) -> i32 {
         input,
         format,
         detect,
+        table_sensitivity,
         selector,
         output,
         threads,
@@ -498,6 +537,7 @@ fn run_command(args: Args) -> i32 {
 
     let format: Format = format.into();
     let detect: DetectMode = detect.into();
+    let table_sensitivity: TableSensitivity = table_sensitivity.into();
     let registry = Arc::new(DecoderRegistry::with_threads(threads));
     let mut succeeded = 0usize;
     let mut failures = Vec::new();
@@ -508,6 +548,7 @@ fn run_command(args: Args) -> i32 {
             target.as_deref(),
             format.clone(),
             detect,
+            table_sensitivity,
             selector.clone(),
             threads,
             &registry,

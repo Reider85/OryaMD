@@ -111,7 +111,7 @@ fn build(
     Some(detection(vec![IrEvent::Block(block)], consumed))
 }
 
-fn is_candidate(line: &str) -> bool {
+pub(crate) fn is_candidate(line: &str) -> bool {
     let trimmed = line.trim();
     let length = trimmed.chars().count();
     if length == 0 || length >= HEADING_MAX_CHARS {

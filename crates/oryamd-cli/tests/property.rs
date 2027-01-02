@@ -108,6 +108,7 @@ fn convert_ex(
         detect,
         html_selector: None,
         output: OutputTarget::Stdout,
+        ..Default::default()
     };
     let decode_cfg = DecodeCfg {
         encoding,

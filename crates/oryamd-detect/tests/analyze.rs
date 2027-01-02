@@ -1101,3 +1101,147 @@ proptest! {
         prop_assert_eq!(format!("{first:?}"), format!("{second:?}"));
     }
 }
+
+fn complete_pipe_profile() -> std::sync::Arc<oryamd_core::DocProfile> {
+    use oryamd_core::{ByteSource, DecodeCfg, DocProfile, FileFormat};
+
+    let text = b"a|b|c\nd|e|f\ng|h|i\n".to_vec();
+    let profile = DocProfile::scan(
+        &mut ByteSource::from_cursor(text),
+        FileFormat::Txt,
+        &DecodeCfg::default(),
+    )
+    .expect("profile scan");
+    assert!(profile.complete);
+    assert_eq!(profile.delimiter.consistency, 1.0);
+    std::sync::Arc::new(profile)
+}
+
+fn has_table(events: &[IrEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, IrEvent::TableChunk(_)))
+}
+
+#[test]
+fn cascade_runs_tier0_tier1_and_exits_before_tier2_on_text() {
+    let (stream, counters) = oryamd_detect::analyze_with_stats(
+        stream(vec![raw(
+            "Name|Age|City\n---|---|---\nAlice|30|NY\nBob|25|LA",
+        )]),
+        &DetectCfg::default(),
+    );
+    let output: Vec<IrEvent> = stream.map(|event| event.expect("ok")).collect();
+    let stats = counters.snapshot();
+    assert!(has_table(&output));
+    assert!(stats.tier0 > 0);
+    assert!(stats.tier1 > 0);
+    assert_eq!(stats.tier2, 0, "txt/csv/html carry no coordinates");
+    assert!(stats.early_exit > 0, "confident table exits early");
+    assert!(stats.incomplete > 0, "no profile -> online/local evidence");
+    for event in &output {
+        match event {
+            IrEvent::TableChunk(chunk) => {
+                let evidence = oryamd_core::Evidence::from_annotations(&chunk.annotations)
+                    .expect("versioned evidence");
+                assert_eq!(evidence.tier(), 1);
+                assert!(evidence.is_incomplete());
+            }
+            IrEvent::Block(block) => {
+                assert!(
+                    oryamd_core::Evidence::from_annotations(&block.annotations).is_some(),
+                    "every detected block has versioned evidence"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn table_sensitivity_accepts_or_rejects_the_same_disputed_case() {
+    let three_rows = raw("Name|Age|City\nAlice|30|NY\nBob|25|LA");
+    let profile = Some(complete_pipe_profile());
+    for (sensitivity, accepted) in [
+        (oryamd_core::TableSensitivity::Low, false),
+        (oryamd_core::TableSensitivity::Normal, true),
+        (oryamd_core::TableSensitivity::High, true),
+    ] {
+        let cfg = DetectCfg {
+            profile: profile.clone(),
+            table_sensitivity: sensitivity,
+            ..DetectCfg::default()
+        };
+        let events: Vec<IrEvent> = analyze(stream(vec![three_rows.clone()]), &cfg)
+            .map(|event| event.expect("ok"))
+            .collect();
+        assert_eq!(has_table(&events), accepted, "sensitivity {sensitivity:?}");
+    }
+
+    let two_rows = raw("Name|Age|City\nAlice|30|NY");
+    for (sensitivity, accepted) in [
+        (oryamd_core::TableSensitivity::Low, false),
+        (oryamd_core::TableSensitivity::Normal, false),
+        (oryamd_core::TableSensitivity::High, true),
+    ] {
+        let cfg = DetectCfg {
+            table_sensitivity: sensitivity,
+            ..DetectCfg::default()
+        };
+        let events: Vec<IrEvent> = analyze(stream(vec![two_rows.clone()]), &cfg)
+            .map(|event| event.expect("ok"))
+            .collect();
+        assert_eq!(has_table(&events), accepted, "two-row {sensitivity:?}");
+    }
+}
+
+#[test]
+fn complete_and_incomplete_profiles_produce_distinct_evidence() {
+    let mut partial = (*complete_pipe_profile()).clone();
+    partial.complete = false;
+    let input = raw("Name|Age|City\nAlice|30|NY\nBob|25|LA");
+    let mut results = Vec::new();
+    for profile in [
+        Some(complete_pipe_profile()),
+        Some(std::sync::Arc::new(partial)),
+        None,
+    ] {
+        let cfg = DetectCfg {
+            profile,
+            ..DetectCfg::default()
+        };
+        let events: Vec<IrEvent> = analyze(stream(vec![input.clone()]), &cfg)
+            .map(|event| event.expect("ok"))
+            .collect();
+        let evidence = events
+            .iter()
+            .find_map(|event| match event {
+                IrEvent::TableChunk(chunk) => {
+                    oryamd_core::Evidence::from_annotations(&chunk.annotations)
+                }
+                _ => None,
+            })
+            .expect("table evidence");
+        results.push((evidence.is_incomplete(), evidence.stats.clone()));
+    }
+    assert!(!results[0].0, "complete profile");
+    assert!(results[0].1.contains_key("profile_consistency"));
+    assert!(results[1].0, "incomplete profile");
+    assert!(!results[1].1.contains_key("profile_consistency"));
+    assert!(results[2].0, "missing profile uses local windows");
+    assert_eq!(results[1].1, results[2].1);
+}
+
+#[test]
+fn cascade_output_and_counters_are_deterministic() {
+    let cfg = DetectCfg {
+        profile: Some(complete_pipe_profile()),
+        ..DetectCfg::default()
+    };
+    let input = || stream(vec![raw("Name|Age|City\nAlice|30|NY\nBob|25|LA\n- item")]);
+    let (first, first_counters) = oryamd_detect::analyze_with_stats(input(), &cfg);
+    let (second, second_counters) = oryamd_detect::analyze_with_stats(input(), &cfg);
+    let first: Vec<IrEvent> = first.map(|event| event.expect("ok")).collect();
+    let second: Vec<IrEvent> = second.map(|event| event.expect("ok")).collect();
+    assert_eq!(first, second);
+    assert_eq!(first_counters.snapshot(), second_counters.snapshot());
+}

@@ -18,6 +18,7 @@ pub mod profile;
 pub mod recovery;
 pub mod render;
 pub mod source;
+pub mod structure;
 
 pub use encoding::{bom_encoding, resolve_encoding, Encoding, ENCODING_SAMPLE_MAX_BYTES};
 pub use error::{
@@ -30,7 +31,7 @@ pub use ir::{
 };
 pub use options::{
     ConvertOptions, DecodeCfg, DetectCfg, DetectMode, EncodingChoice, FileFormat, Format,
-    OutputTarget,
+    OutputTarget, TableSensitivity,
 };
 pub use pipeline::{run_pipeline, PipelineHooks, PipelineStats};
 pub use profile::{
@@ -42,6 +43,11 @@ pub use profile::{
 pub use recovery::{bounded_fragment, recover_corrupt_block};
 pub use render::{render, RenderStats, Renderer};
 pub use source::{ByteSource, PeekRead};
+pub use structure::{
+    Evidence, StructureDecision, ANNOTATION_EVIDENCE_INCOMPLETE, ANNOTATION_EVIDENCE_STAT_PREFIX,
+    ANNOTATION_EVIDENCE_THRESHOLD_PREFIX, ANNOTATION_EVIDENCE_TIER, ANNOTATION_EVIDENCE_VERSION,
+    EVIDENCE_SCHEMA_VERSION,
+};
 
 /// Default size of a read buffer (4 MiB).
 pub const BUFFER_DEFAULT_BYTES: usize = 4 * 1024 * 1024;

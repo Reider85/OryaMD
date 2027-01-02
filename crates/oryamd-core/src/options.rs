@@ -57,6 +57,22 @@ pub enum DetectMode {
     Off,
 }
 
+/// Sensitivity of the table heuristic cascade.
+///
+/// Lower sensitivity demands stronger evidence before a delimiter run is
+/// accepted as a table. The thresholds live in `oryamd-detect::rules` and are
+/// mapped from these variants; the default is [`Self::Normal`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableSensitivity {
+    /// Only high-confidence tables; minimizes false positives.
+    Low,
+    /// Balanced default matching the MVP golden corpus.
+    #[default]
+    Normal,
+    /// Accepts weaker/borderline table candidates.
+    High,
+}
+
 /// Destination of the rendered Markdown.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutputTarget {
@@ -80,6 +96,8 @@ pub struct ConvertOptions {
     pub threads: usize,
     /// Heuristic mode.
     pub detect: DetectMode,
+    /// Sensitivity of the table heuristic cascade.
+    pub table_sensitivity: TableSensitivity,
     /// CSS-like selector applied to HTML input only.
     pub html_selector: Option<String>,
     /// Where to write the result.
@@ -119,6 +137,7 @@ impl Default for ConvertOptions {
             format: Format::Auto,
             threads: 1,
             detect: DetectMode::Auto,
+            table_sensitivity: TableSensitivity::Normal,
             html_selector: None,
             output: OutputTarget::Stdout,
         }
@@ -159,6 +178,8 @@ pub struct DetectCfg {
     /// Passed by [`Arc`] so no large structures are cloned; `None` means the
     /// detector must rely on local window statistics (online/partial profile).
     pub profile: Option<Arc<DocProfile>>,
+    /// Sensitivity of the table heuristic cascade.
+    pub table_sensitivity: TableSensitivity,
 }
 
 impl Default for DetectCfg {
@@ -166,6 +187,7 @@ impl Default for DetectCfg {
         Self {
             mode: DetectMode::Auto,
             profile: None,
+            table_sensitivity: TableSensitivity::Normal,
         }
     }
 }

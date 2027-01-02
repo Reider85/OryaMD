@@ -121,6 +121,7 @@ fn convert_in_process(input: &Path, selector: Option<&str>) -> Vec<u8> {
         detect: DetectMode::Auto,
         html_selector: selector.map(str::to_owned),
         output: OutputTarget::Stdout,
+        ..Default::default()
     };
     let source = ByteSource::from_path(input, BUFFER_DEFAULT_BYTES)
         .unwrap_or_else(|error| panic!("failed to open {}: {error}", input.display()));
@@ -687,6 +688,7 @@ fn collect_tables(input: &Path, format: &str) -> Vec<ExpectedTable> {
         detect: DetectMode::Auto,
         html_selector: None,
         output: OutputTarget::Stdout,
+        ..Default::default()
     };
     let source = ByteSource::from_path(input, BUFFER_DEFAULT_BYTES)
         .unwrap_or_else(|error| panic!("failed to open {}: {error}", input.display()));
@@ -903,6 +905,7 @@ fn long_table_is_chunked_by_row_limit_with_stable_metadata() {
         detect: DetectMode::Auto,
         html_selector: None,
         output: OutputTarget::Stdout,
+        ..Default::default()
     };
     let decode_cfg = DecodeCfg {
         table_chunk_rows: 8,

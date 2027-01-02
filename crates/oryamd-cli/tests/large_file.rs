@@ -242,6 +242,7 @@ fn conversion_joins_all_workers() {
             detect: DetectMode::Auto,
             html_selector: None,
             output: OutputTarget::Stdout,
+            ..Default::default()
         };
         let source = ByteSource::from_path(input.path(), BUFFER_DEFAULT_BYTES).expect("source");
         let mut output = Vec::new();
